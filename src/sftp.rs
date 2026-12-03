@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Clone)]
 struct Params {
@@ -41,10 +41,15 @@ pub struct SftpVfs {
     params: Params,
     codec: NameCodec,
     label: String,
+    last_io: Instant,
 }
 
 fn e2s(e: ssh2::Error) -> String {
     e.message().to_string()
+}
+
+fn is_transport_error(e: &ssh2::Error) -> bool {
+    matches!(e.code(), ssh2::ErrorCode::Session(_))
 }
 
 /// Checks the server's key against ~/.ssh/known_hosts and the app's own list.
@@ -111,6 +116,7 @@ fn open(p: &Params) -> Res<(Session, Sftp, String, Option<std::process::Child>)>
             .next()
             .ok_or_else(|| format!("Can't find {host}"))?;
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| e.to_string())?;
+        let _ = tcp.set_nodelay(true);
         session.set_tcp_stream(tcp);
     }
     session.set_timeout(30_000);
@@ -121,6 +127,7 @@ fn open(p: &Params) -> Res<(Session, Sftp, String, Option<std::process::Child>)>
         let hint = if p.proxy.is_some() { " (through the ProxyJump/ProxyCommand from ~/.ssh/config)" } else { "" };
         return Err(format!("{}{hint}", e2s(e)));
     }
+    session.set_keepalive(true, 25);
     check_host_key(&session, host, p.port)?;
 
     let user = if p.user.trim().is_empty() { std::env::var("USER").unwrap_or_default() } else { p.user.clone() };
@@ -176,7 +183,41 @@ impl SftpVfs {
             label: format!("{user}@{host}"),
             params,
             codec: NameCodec::new(encoding),
+            last_io: Instant::now(),
         })
+    }
+
+    fn force_reconnect(&mut self) -> Res<()> {
+        let (session, sftp, _, child) = open(&self.params)?;
+        if let Some(mut old) = std::mem::replace(&mut self.proxy_child, child) {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        self.session = session;
+        self.sftp = sftp;
+        self.last_io = Instant::now();
+        Ok(())
+    }
+
+    /// Runs an SFTP/SSH closure, sending a keepalive check after idle gaps and transparently
+    /// reconnecting once when the underlying SSH session or channel dropped.
+    fn run_sftp<T>(&mut self, mut f: impl FnMut(&Session, &Sftp) -> Result<T, ssh2::Error>) -> Res<T> {
+        if self.last_io.elapsed() >= Duration::from_secs(25) && self.session.keepalive_send().is_err() {
+            let _ = self.force_reconnect();
+        }
+        match f(&self.session, &self.sftp) {
+            Ok(v) => {
+                self.last_io = Instant::now();
+                Ok(v)
+            }
+            Err(e) if is_transport_error(&e) => {
+                self.force_reconnect()?;
+                let v = f(&self.session, &self.sftp).map_err(e2s)?;
+                self.last_io = Instant::now();
+                Ok(v)
+            }
+            Err(e) => Err(e2s(e)),
+        }
     }
 
     /// A path as the server spells it (in its text encoding).
@@ -217,11 +258,12 @@ impl Vfs for SftpVfs {
         })
     }
     fn home(&mut self) -> Res<String> {
-        let p = self.sftp.realpath(Path::new(".")).map_err(e2s)?;
+        let p = self.run_sftp(|_, sftp| sftp.realpath(Path::new(".")))?;
         Ok(self.text(&p))
     }
     fn list(&mut self, path: &str) -> Res<Vec<Entry>> {
-        let items = self.sftp.readdir(&self.p(path)?).map_err(e2s)?;
+        let req = self.p(path)?;
+        let items = self.run_sftp(|_, sftp| sftp.readdir(&req))?;
         let mut out = Vec::with_capacity(items.len());
         for (p, mut st) in items {
             let name = p.file_name().map(|s| self.codec.decode(s.as_bytes())).unwrap_or_default();
@@ -250,21 +292,28 @@ impl Vfs for SftpVfs {
         Ok(out)
     }
     fn mkdir(&mut self, path: &str) -> Res<()> {
-        self.sftp.mkdir(&self.p(path)?, 0o755).map_err(e2s)
+        let req = self.p(path)?;
+        self.run_sftp(|_, sftp| sftp.mkdir(&req, 0o755))
     }
     fn remove_file(&mut self, path: &str) -> Res<()> {
-        self.sftp.unlink(&self.p(path)?).map_err(e2s)
+        let req = self.p(path)?;
+        self.run_sftp(|_, sftp| sftp.unlink(&req))
     }
     fn remove_dir(&mut self, path: &str) -> Res<()> {
-        self.sftp.rmdir(&self.p(path)?).map_err(e2s)
+        let req = self.p(path)?;
+        self.run_sftp(|_, sftp| sftp.rmdir(&req))
     }
     fn rename(&mut self, from: &str, to: &str) -> Res<()> {
-        self.sftp.rename(&self.p(from)?, &self.p(to)?, None).map_err(e2s)
+        let f = self.p(from)?;
+        let t = self.p(to)?;
+        self.run_sftp(|_, sftp| sftp.rename(&f, &t, None))
     }
     fn download(&mut self, path: &str, to: &Path, progress: &mut dyn FnMut(u64)) -> Res<()> {
-        let mut r = self.sftp.open(&self.p(path)?).map_err(e2s)?;
+        let req = self.p(path)?;
+        let mut r = self.run_sftp(|_, sftp| sftp.open(&req))?;
         let mut w = std::fs::File::create(to).map_err(|e| e.to_string())?;
         copy_with_progress(&mut r, &mut w, progress).map_err(|e| e.to_string())?;
+        self.last_io = Instant::now();
         if let Some(t) = r.stat().ok().and_then(|s| s.mtime) {
             let _ = w.set_modified(UNIX_EPOCH + Duration::from_secs(t));
         }
@@ -273,9 +322,10 @@ impl Vfs for SftpVfs {
     fn upload(&mut self, from: &Path, path: &str, progress: &mut dyn FnMut(u64)) -> Res<()> {
         let remote = self.p(path)?;
         let mut r = std::fs::File::open(from).map_err(|e| e.to_string())?;
-        let mut w = self.sftp.create(&remote).map_err(e2s)?;
+        let mut w = self.run_sftp(|_, sftp| sftp.create(&remote))?;
         copy_with_progress(&mut r, &mut w, progress).map_err(|e| e.to_string())?;
         drop(w);
+        self.last_io = Instant::now();
         // keep the file's date, so "newer only" and sync work across uploads
         if let Some(secs) = std::fs::metadata(from)
             .and_then(|m| m.modified())
@@ -297,29 +347,24 @@ impl Vfs for SftpVfs {
     }
     fn reconnect(&mut self) -> Res<()> {
         if self.sftp.realpath(Path::new(".")).is_ok() {
+            self.last_io = Instant::now();
             return Ok(());
         }
-        let (session, sftp, _, child) = open(&self.params)?;
-        if let Some(mut old) = std::mem::replace(&mut self.proxy_child, child) {
-            let _ = old.kill();
-            let _ = old.wait();
-        }
-        self.session = session;
-        self.sftp = sftp;
-        Ok(())
+        self.force_reconnect()
     }
     fn exec(&mut self, command: &str) -> Res<(i32, String)> {
         use std::io::Read;
-        let mut ch = self.session.channel_session().map_err(e2s)?;
+        let mut ch = self.run_sftp(|session, _| session.channel_session())?;
         ch.exec(command).map_err(e2s)?;
         let mut out = String::new();
         let _ = ch.read_to_string(&mut out);
         let _ = ch.wait_close();
+        self.last_io = Instant::now();
         Ok((ch.exit_status().unwrap_or(-1), out))
     }
     fn info(&mut self, path: &str) -> Res<Info> {
         let p = self.p(path)?;
-        let l = self.sftp.lstat(&p).map_err(e2s)?;
+        let l = self.run_sftp(|_, sftp| sftp.lstat(&p))?;
         let link_target = if l.file_type().is_symlink() {
             self.sftp.readlink(&p).ok().map(|t| self.text(&t))
         } else {
@@ -341,8 +386,11 @@ impl Vfs for SftpVfs {
         })
     }
     fn set_mode(&mut self, path: &str, mode: u32) -> Res<()> {
-        let st = FileStat { size: None, uid: None, gid: None, perm: Some(mode & 0o7777), atime: None, mtime: None };
-        self.sftp.setstat(&self.p(path)?, st).map_err(e2s)
+        let req = self.p(path)?;
+        self.run_sftp(|_, sftp| {
+            let st = FileStat { size: None, uid: None, gid: None, perm: Some(mode & 0o7777), atime: None, mtime: None };
+            sftp.setstat(&req, st)
+        })
     }
     fn set_owner(&mut self, path: &str, owner: &str, group: &str) -> Res<()> {
         let parse = |s: &str, what: &str| -> Res<Option<u32>> {
@@ -357,18 +405,38 @@ impl Vfs for SftpVfs {
             return Ok(());
         }
         // SFTP sets both at once: keep the one that wasn't given
-        let cur = self.sftp.stat(&self.p(path)?).map_err(e2s)?;
-        let st = FileStat {
-            size: None,
-            uid: uid.or(cur.uid),
-            gid: gid.or(cur.gid),
-            perm: None,
-            atime: None,
-            mtime: None,
-        };
-        self.sftp.setstat(&self.p(path)?, st).map_err(e2s)
+        let req = self.p(path)?;
+        let cur = self.run_sftp(|_, sftp| sftp.stat(&req))?;
+        self.run_sftp(|_, sftp| {
+            let st = FileStat {
+                size: None,
+                uid: uid.or(cur.uid),
+                gid: gid.or(cur.gid),
+                perm: None,
+                atime: None,
+                mtime: None,
+            };
+            sftp.setstat(&req, st)
+        })
     }
     fn symlink(&mut self, target: &str, path: &str) -> Res<()> {
-        self.sftp.symlink(&self.p(path)?, &self.p(target)?).map_err(e2s)
+        let t = self.p(target)?;
+        let p = self.p(path)?;
+        self.run_sftp(|_, sftp| sftp.symlink(&p, &t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_transport_vs_sftp_errors() {
+        let transport = ssh2::Error::new(ssh2::ErrorCode::Session(-7), "Unable to send FXP_OPEN*");
+        let missing = ssh2::Error::new(ssh2::ErrorCode::SFTP(2), "No such file");
+        let perm = ssh2::Error::new(ssh2::ErrorCode::SFTP(3), "Permission denied");
+        assert!(is_transport_error(&transport));
+        assert!(!is_transport_error(&missing));
+        assert!(!is_transport_error(&perm));
     }
 }

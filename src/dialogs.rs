@@ -7,13 +7,12 @@ use crate::jobs::{lock, Msg, Op};
 use crate::rename::{Case, NumPos};
 use crate::settings::{Policy, Workspace};
 use crate::sync::What;
-use crate::ui::{display_path, human_date, human_size, ACCENT, TEXT, TEXT_DIM};
+use crate::theme::{palette, ThemeId};
+use crate::ui::{display_path, human_date, human_size};
 use crate::vfs;
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-const RED: Color32 = Color32::from_rgb(0xC6, 0x28, 0x28);
 
 fn window(title: &str) -> egui::Window<'static> {
     egui::Window::new(title.to_string())
@@ -23,15 +22,16 @@ fn window(title: &str) -> egui::Window<'static> {
 }
 
 fn primary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text.to_string()).color(Color32::WHITE)).fill(ACCENT)
+    let pal = palette();
+    egui::Button::new(egui::RichText::new(text.to_string()).color(pal.accent_text)).fill(pal.accent)
 }
 
 fn note(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(text).size(11.0).color(TEXT_DIM)).wrap());
+    ui.add(egui::Label::new(egui::RichText::new(text).size(11.0).color(palette().text_dim)).wrap());
 }
 
-fn valid_name(n: &str) -> bool {
-    !n.is_empty() && !n.contains('/') && n != "." && n != ".."
+fn danger_btn(text: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.to_string()).color(Color32::WHITE)).fill(palette().danger_bg)
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -72,7 +72,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         egui::ComboBox::from_id_salt("sshconfig").selected_text("Choose a host from ~/.ssh/config").width(280.0).show_ui(ui, |ui| {
                             let hosts = crate::sshconfig::hosts();
                             if hosts.is_empty() {
-                                ui.label(egui::RichText::new("No hosts in ~/.ssh/config").color(TEXT_DIM));
+                                ui.label(egui::RichText::new("No hosts in ~/.ssh/config").color(palette().text_dim));
                             }
                             for h in hosts {
                                 let detail = match (&h.user, &h.hostname) {
@@ -184,9 +184,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
                                 ui.painter().circle_filled(r.center(), 6.5, col);
                                 if selected {
-                                    ui.painter().circle_stroke(r.center(), 8.5, Stroke::new(1.5, TEXT));
+                                    ui.painter().circle_stroke(r.center(), 8.5, Stroke::new(1.5, palette().text));
                                 } else if resp.hovered() {
-                                    ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.0, TEXT_DIM));
+                                    ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.0, palette().text_dim));
                                 }
                                 if resp.on_hover_text(cname).clicked() {
                                     fav.color = Some(cname.to_string());
@@ -211,7 +211,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 if let Some(e) = error {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(RED)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(palette().danger)).wrap());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -297,76 +297,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             }
         }
-        Dialog::NewFolder { .. } | Dialog::NewFile { .. } => {
-            let folder = matches!(dialog, Dialog::NewFolder { .. });
-            let name = match &mut dialog {
-                Dialog::NewFolder { name } | Dialog::NewFile { name } => name,
-                _ => unreachable!(),
-            };
-            let mut ok = false;
-            let where_ = display_path(&app.panes[a].path);
-            let taken = app.panes[a].entries.iter().any(|e| e.name == name.trim());
-            window(if folder { "New Folder" } else { "New File" }).show(ctx, |ui| {
-                ui.label(format!("Create a {} in {where_}", if folder { "folder" } else { "file" }));
-                ui.add(egui::TextEdit::singleline(name).desired_width(300.0)).request_focus();
-                if taken {
-                    ui.label(egui::RichText::new("That name is taken.").size(11.0).color(RED));
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        keep = false;
-                    }
-                    if ui.add_enabled(!taken, primary("Create")).clicked() {
-                        ok = true;
-                    }
-                });
-            });
-            if enter && !taken {
-                ok = true;
-            }
-            if esc {
-                keep = false;
-            }
-            if ok && keep {
-                let n = name.trim().to_string();
-                if valid_name(&n) {
-                    if folder {
-                        app.new_folder(a, n);
-                    } else {
-                        app.new_file(a, n);
-                    }
-                }
-                keep = false;
-            }
-        }
-        Dialog::Rename { old, name } => {
-            let mut ok = false;
-            window("Rename").show(ctx, |ui| {
-                ui.label(format!("New name for “{old}”"));
-                ui.add(egui::TextEdit::singleline(name).desired_width(300.0)).request_focus();
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        keep = false;
-                    }
-                    if ui.add(primary("Rename")).clicked() {
-                        ok = true;
-                    }
-                });
-            });
-            if enter {
-                ok = true;
-            }
-            if esc {
-                keep = false;
-            }
-            if ok && keep {
-                let n = name.trim().to_string();
-                if valid_name(&n) && n != *old {
-                    app.rename_batch(a, vec![(old.clone(), n)], &format!("Rename of “{old}”"));
-                }
-                keep = false;
-            }
-        }
         Dialog::ConfirmDelete { items } => {
             let mut ok = false;
             window("Delete Immediately").show(ctx, |ui| {
@@ -383,7 +313,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     if ui.button("Cancel").clicked() {
                         keep = false;
                     }
-                    let del = egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(0xD0, 0x3A, 0x2F));
+                    let del = danger_btn("Delete");
                     if ui.add(del).clicked() {
                         ok = true;
                     }
@@ -408,7 +338,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     if ui.button("Cancel").clicked() {
                         keep = false;
                     }
-                    let b = egui::Button::new(egui::RichText::new("Empty Trash").color(Color32::WHITE)).fill(Color32::from_rgb(0xD0, 0x3A, 0x2F));
+                    let b = danger_btn("Empty Trash");
                     if ui.add(b).clicked() {
                         ok = true;
                     }
@@ -433,7 +363,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     if ui.button("Cancel").clicked() {
                         keep = false;
                     }
-                    let b = egui::Button::new(egui::RichText::new("Remove").color(Color32::WHITE)).fill(Color32::from_rgb(0xD0, 0x3A, 0x2F));
+                    let b = danger_btn("Remove");
                     if ui.add(b).clicked() {
                         ok = true;
                     }
@@ -463,7 +393,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     if ui.button("Cancel").clicked() {
                         keep = false;
                     }
-                    let b = egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(0xD0, 0x3A, 0x2F));
+                    let b = danger_btn("Delete");
                     if ui.add(b).clicked() {
                         ok = true;
                     }
@@ -515,10 +445,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 note(ui, "Drag buttons in the preview to reorder, drop between capsules to start a new group, or drag out to remove. Click or drag items below to add them.");
                 ui.add_space(6.0);
 
+                let pal = crate::theme::palette();
                 // ---- Live Toolbar Preview
                 let preview_frame = egui::Frame::new()
-                    .fill(Color32::from_rgb(0xF0, 0xF1, 0xF5))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0xD6, 0xD7, 0xDC)))
+                    .fill(pal.tab_bar)
+                    .stroke(Stroke::new(1.0, pal.line))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(10, 8));
                 let resp_frame = preview_frame.show(ui, |ui| {
@@ -528,11 +459,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         crate::ui::capsule_glass(ui, 2, 28.0, true, |ui| {
                             for ic in [crate::ui::Ic::Back, crate::ui::Ic::Forward] {
                                 let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 30.0), Sense::hover());
-                                crate::ui::paint_ic(ui.painter(), r.center(), ic, TEXT_DIM);
+                                crate::ui::paint_ic(ui.painter(), r.center(), ic, pal.text_dim);
                                 resp.on_hover_text("Back / Forward (always shown)");
                             }
                         });
-                        ui.label(egui::RichText::new("Documents").size(13.5).color(TEXT));
+                        ui.label(egui::RichText::new("Documents").size(13.5).color(pal.text));
                         ui.add_space(6.0);
 
                         let dragging = drag.is_some();
@@ -540,8 +471,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
                         if groups.is_empty() {
                             let (r, _) = ui.allocate_exact_size(Vec2::new(140.0, 34.0), Sense::hover());
-                            ui.painter().rect_stroke(r, CornerRadius::same(17), Stroke::new(1.0, TEXT_DIM), StrokeKind::Inside);
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop items here", FontId::proportional(11.5), TEXT_DIM);
+                            ui.painter().rect_stroke(r, CornerRadius::same(17), Stroke::new(1.0, pal.text_dim), StrokeKind::Inside);
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop items here", FontId::proportional(11.5), pal.text_dim);
                             gap_slots.push((r, 0));
                         } else {
                             let first_at = groups[0].0;
@@ -557,13 +488,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click_and_drag());
                                         let is_dragged = *drag == Some(ToolbarDrag::Bar(*orig_idx));
                                         if is_dragged {
-                                            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(7), ACCENT.gamma_multiply(0.18));
+                                            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(7), pal.accent.gamma_multiply(0.18));
                                         } else if resp.hovered() {
-                                            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(7), Color32::from_rgba_unmultiplied(0xE0, 0xE2, 0xE8, 200));
+                                            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(7), pal.surface_hover);
                                         }
                                         for (k, ic) in icons.iter().enumerate() {
                                             let c = Pos2::new(r.left() + 16.0 + k as f32 * 32.0, r.center().y);
-                                            crate::ui::paint_ic(ui.painter(), c, *ic, if is_dragged { TEXT_DIM } else { TEXT });
+                                            crate::ui::paint_ic(ui.painter(), c, *ic, if is_dragged { pal.text_dim } else { pal.text });
                                         }
                                         if resp.drag_started() {
                                             *drag = Some(ToolbarDrag::Bar(*orig_idx));
@@ -581,8 +512,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
                         // Fixed Filter preview pill
                         let (fr, _) = ui.allocate_exact_size(Vec2::new(82.0, 28.0), Sense::hover());
-                        ui.painter().rect(fr, CornerRadius::same(14), Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0xDC, 0xDC, 0xE0)), StrokeKind::Inside);
-                        ui.painter().text(Pos2::new(fr.left() + 12.0, fr.center().y), Align2::LEFT_CENTER, "🔍 Filter", FontId::proportional(11.5), TEXT_DIM);
+                        ui.painter().rect(fr, CornerRadius::same(14), pal.input_bg, Stroke::new(1.0, pal.line), StrokeKind::Inside);
+                        ui.painter().text(Pos2::new(fr.left() + 12.0, fr.center().y), Align2::LEFT_CENTER, "🔍 Filter", FontId::proportional(11.5), pal.text_dim);
                     });
                 });
                 preview_rect = resp_frame.response.rect;
@@ -597,20 +528,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         let icons = crate::ui::tool_preview_icons(id);
                         let icon_w = if *id == "space" { 14.0 } else { icons.len().max(1) as f32 * 22.0 };
                         let font = FontId::proportional(12.0);
-                        let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x);
+                        let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), pal.text).size().x);
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_w + text_w + 18.0, 28.0), Sense::click_and_drag());
-                        let fill = if resp.hovered() { Color32::from_rgb(0xEB, 0xED, 0xF2) } else { Color32::WHITE };
-                        ui.painter().rect(r, CornerRadius::same(7), fill, Stroke::new(1.0, Color32::from_rgb(0xD8, 0xDA, 0xE0)), StrokeKind::Inside);
+                        let fill = if resp.hovered() { pal.surface_hover } else { pal.surface };
+                        ui.painter().rect(r, CornerRadius::same(7), fill, Stroke::new(1.0, pal.line), StrokeKind::Inside);
                         if *id == "space" {
                             let x = r.left() + 12.0;
-                            ui.painter().line_segment([Pos2::new(x, r.top() + 6.0), Pos2::new(x, r.bottom() - 6.0)], Stroke::new(2.0, ACCENT));
+                            ui.painter().line_segment([Pos2::new(x, r.top() + 6.0), Pos2::new(x, r.bottom() - 6.0)], Stroke::new(2.0, pal.accent));
                         } else {
                             for (k, ic) in icons.iter().enumerate() {
                                 let c = Pos2::new(r.left() + 14.0 + k as f32 * 20.0, r.center().y);
-                                crate::ui::paint_ic(ui.painter(), c, *ic, TEXT);
+                                crate::ui::paint_ic(ui.painter(), c, *ic, pal.text);
                             }
                         }
-                        ui.painter().text(Pos2::new(r.left() + icon_w + 8.0, r.center().y), Align2::LEFT_CENTER, label, font, TEXT);
+                        ui.painter().text(Pos2::new(r.left() + icon_w + 8.0, r.center().y), Align2::LEFT_CENTER, label, font, pal.text);
                         if resp.drag_started() {
                             *drag = Some(ToolbarDrag::Palette(pi));
                         } else if resp.clicked() {
@@ -712,14 +643,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         crate::settings::normalize_toolbar(items);
                         *drag = None;
                     } else if let Some(pt) = ptr {
+                        let pal = crate::theme::palette();
                         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tb-drag-overlay")));
                         match &target {
                             Some(Target::Into { line_x, y0, y1, .. }) => {
-                                painter.line_segment([Pos2::new(*line_x, *y0), Pos2::new(*line_x, *y1)], Stroke::new(2.5, ACCENT));
+                                painter.line_segment([Pos2::new(*line_x, *y0), Pos2::new(*line_x, *y1)], Stroke::new(2.5, pal.accent));
                             }
                             Some(Target::NewGroup { rect, .. }) => {
-                                painter.rect(*rect, CornerRadius::same(11), ACCENT.gamma_multiply(0.18), Stroke::new(1.5, ACCENT), StrokeKind::Inside);
-                                painter.text(rect.center(), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), ACCENT);
+                                painter.rect(*rect, CornerRadius::same(11), pal.accent.gamma_multiply(0.18), Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+                                painter.text(rect.center(), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), pal.accent);
                             }
                             _ => {}
                         }
@@ -730,11 +662,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         } else {
                             crate::ui::tool_title(&did)
                         };
-                        let bg = if matches!(target, Some(Target::Remove)) { RED } else { ACCENT };
-                        let galley = painter.layout_no_wrap(ghost_label, FontId::proportional(12.0), Color32::WHITE);
+                        let (bg, fg) = if matches!(target, Some(Target::Remove)) {
+                            (pal.danger_bg, Color32::WHITE)
+                        } else {
+                            (pal.accent, pal.accent_text)
+                        };
+                        let galley = painter.layout_no_wrap(ghost_label, FontId::proportional(12.0), fg);
                         let gr = Rect::from_min_size(pt + Vec2::new(12.0, 10.0), galley.size() + Vec2::new(16.0, 8.0));
                         painter.rect_filled(gr, CornerRadius::same(6), bg.gamma_multiply(0.92));
-                        painter.galley(gr.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+                        painter.galley(gr.min + Vec2::new(8.0, 4.0), galley, fg);
                         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                         ctx.request_repaint();
                     }
@@ -917,9 +853,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         *sel = 0;
                     }
                     ui.add_space(4.0);
+                    let pal = crate::theme::palette();
                     egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
                         for (i, (text, kind, _)) in items.iter().enumerate() {
-                            let resp = ui.add_sized([500.0, 22.0], egui::Button::new(egui::RichText::new(text).color(TEXT)).shortcut_text(egui::RichText::new(kind).color(TEXT_DIM)).selected(i == *sel).frame(i == *sel));
+                            let resp = ui.add_sized([500.0, 22.0], egui::Button::new(egui::RichText::new(text).color(pal.text)).shortcut_text(egui::RichText::new(kind).color(pal.text_dim)).selected(i == *sel).frame(i == *sel));
                             if i == *sel {
                                 resp.scroll_to_me(None);
                             }
@@ -928,7 +865,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             }
                         }
                         if items.is_empty() {
-                            ui.label(egui::RichText::new("Nothing matches").color(TEXT_DIM));
+                            ui.label(egui::RichText::new("Nothing matches").color(pal.text_dim));
                         }
                     });
                 });
@@ -969,13 +906,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         start = true;
                     }
                 });
+                let pal = crate::theme::palette();
                 ui.horizontal(|ui| {
                     if *running {
                         ui.spinner();
                         ui.label(format!("Searching… {} found", results.len()));
                     } else if *search > 0 {
                         let more = if results.len() >= 5000 { " (stopped at 5000)" } else { "" };
-                        ui.label(egui::RichText::new(format!("{} found{more}. Double-click one to show it.", results.len())).color(TEXT_DIM));
+                        ui.label(egui::RichText::new(format!("{} found{more}. Double-click one to show it.", results.len())).color(pal.text_dim));
                     }
                 });
                 egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show_rows(ui, 20.0, results.len(), |ui, range| {
@@ -983,7 +921,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         let (dir, e) = &results[i];
                         let rel = dir.strip_prefix(root.as_str()).unwrap_or(dir).trim_start_matches('/');
                         let label = format!("{} {}", if e.is_dir { "📁" } else { "📄" }, e.name);
-                        let resp = ui.add_sized([540.0, 20.0], egui::Button::new(egui::RichText::new(label).color(TEXT)).shortcut_text(egui::RichText::new(if rel.is_empty() { "." } else { rel }).color(TEXT_DIM)).frame(false));
+                        let resp = ui.add_sized([540.0, 20.0], egui::Button::new(egui::RichText::new(label).color(pal.text)).shortcut_text(egui::RichText::new(if rel.is_empty() { "." } else { rel }).color(pal.text_dim)).frame(false));
                         if resp.double_clicked() {
                             show = Some((dir.clone(), e.name.clone()));
                         }
@@ -1038,15 +976,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         });
                     }
                     Some(Err(e)) => {
-                        ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(RED)).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(palette().danger)).wrap());
                     }
                     Some(Ok(list)) => {
+                        let pal = crate::theme::palette();
                         let pane = app.panes.by_uid(*uid);
                         let sizes = pane.as_ref().map(|p| (p.path.clone(), p.sizes.clone(), p.sizing.clone()));
                         if list.len() == 1 {
                             let (path, info) = &list[0];
                             let name = vfs::file_name(path);
-                            ui.label(egui::RichText::new(if name.is_empty() { "/".to_string() } else { name.clone() }).size(16.0).strong().color(TEXT));
+                            ui.label(egui::RichText::new(if name.is_empty() { "/".to_string() } else { name.clone() }).size(16.0).strong().color(pal.text));
                             ui.add_space(4.0);
                             egui::Grid::new("info").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                                 let e = crate::vfs::Entry { name: name.clone(), is_dir: info.is_dir, link: info.link_target.is_some(), ..Default::default() };
@@ -1097,7 +1036,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             });
                         } else {
                             let files: u64 = list.iter().filter_map(|(_, i)| i.size).sum();
-                            ui.label(egui::RichText::new(format!("{} items", list.len())).size(16.0).strong().color(TEXT));
+                            ui.label(egui::RichText::new(format!("{} items", list.len())).size(16.0).strong().color(pal.text));
                             ui.label(format!("Files: {}", human_size(files)));
                             note(ui, "Changes below apply to every selected item.");
                         }
@@ -1140,7 +1079,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                         }
                                     }
                                 }
-                                ui.label(egui::RichText::new(vfs::mode_string(*mode)).monospace().color(TEXT_DIM));
+                                ui.label(egui::RichText::new(vfs::mode_string(*mode)).monospace().color(pal.text_dim));
                             });
                             if first.can_chown {
                                 ui.horizontal(|ui| {
@@ -1227,12 +1166,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let before = format!("{opts:?}");
             let rsync_ok = app.rsync_possible(s);
             window("Sync").min_width(560.0).show(ctx, |ui| {
+                let pal = crate::theme::palette();
                 egui::Grid::new("sync-where").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
                     ui.label("From");
-                    ui.label(egui::RichText::new(&from).color(TEXT));
+                    ui.label(egui::RichText::new(&from).color(pal.text));
                     ui.end_row();
                     ui.label("To");
-                    ui.label(egui::RichText::new(&to).color(TEXT));
+                    ui.label(egui::RichText::new(&to).color(pal.text));
                     ui.end_row();
                 });
                 note(ui, "The destination is made to match the source. Nothing changes until you press Sync.");
@@ -1244,7 +1184,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut opts.add, "Add new items");
                     ui.checkbox(&mut opts.update, "Update changed items");
-                    let c = if opts.delete { RED } else { TEXT };
+                    let c = if opts.delete { pal.danger } else { pal.text };
                     ui.checkbox(&mut opts.delete, egui::RichText::new("Delete items missing from the source").color(c));
                 });
                 ui.checkbox(&mut opts.compare_size, "Also update files whose size differs");
@@ -1266,7 +1206,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.label("Time offset");
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut opts.offset_hours).speed(0.25).range(-24.0..=24.0).suffix(" h"));
-                        ui.label(egui::RichText::new("the destination's clock is ahead by (minus: behind)").size(11.0).color(TEXT_DIM));
+                        ui.label(egui::RichText::new("the destination's clock is ahead by (minus: behind)").size(11.0).color(pal.text_dim));
                     });
                     ui.end_row();
                 });
@@ -1283,7 +1223,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     None => note(ui, "Press Compare to see what would change."),
                     Some(Err(e)) => {
-                        ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(RED)).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(pal.danger)).wrap());
                     }
                     Some(Ok(actions)) => {
                         let count = |w: What| actions.iter().filter(|x| x.what == w).count();
@@ -1302,14 +1242,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show_rows(ui, 18.0, actions.len(), |ui, range| {
                                 for x in &actions[range] {
                                     let (sym, c) = match x.what {
-                                        What::Add => ("+ add", Color32::from_rgb(0x2F, 0x9E, 0x5B)),
-                                        What::Update => ("↻ update", ACCENT),
-                                        What::Delete => ("− delete", RED),
-                                        What::MkDir => ("+ folder", Color32::from_rgb(0x2F, 0x9E, 0x5B)),
+                                        What::Add => ("+ add", pal.success),
+                                        What::Update => ("↻ update", pal.accent),
+                                        What::Delete => ("− delete", pal.danger),
+                                        What::MkDir => ("+ folder", pal.success),
                                     };
                                     ui.horizontal(|ui| {
                                         ui.add_sized([70.0, 18.0], egui::Label::new(egui::RichText::new(sym).size(11.5).color(c)));
-                                        ui.label(egui::RichText::new(&x.rel).size(12.0).color(TEXT));
+                                        ui.label(egui::RichText::new(&x.rel).size(12.0).color(pal.text));
                                     });
                                 }
                             });
@@ -1447,6 +1387,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.end_row();
                 });
                 ui.separator();
+                let pal = crate::theme::palette();
                 egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
                     egui::Grid::new("mr-preview").num_columns(3).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
                         ui.label(egui::RichText::new("Now").strong());
@@ -1455,8 +1396,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.end_row();
                         for r in &rows {
                             ui.label(&r.old);
-                            ui.label(egui::RichText::new(&r.new).color(if r.problem.is_some() { RED } else if r.new != r.old { ACCENT } else { TEXT_DIM }));
-                            ui.label(egui::RichText::new(r.problem.clone().unwrap_or_default()).size(11.0).color(RED));
+                            ui.label(egui::RichText::new(&r.new).color(if r.problem.is_some() { pal.danger } else if r.new != r.old { pal.accent } else { pal.text_dim }));
+                            ui.label(egui::RichText::new(r.problem.clone().unwrap_or_default()).size(11.0).color(pal.danger));
                             ui.end_row();
                         }
                     });
@@ -1470,7 +1411,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         go = true;
                     }
                     if bad > 0 {
-                        ui.label(egui::RichText::new(format!("{bad} names need fixing")).color(RED));
+                        ui.label(egui::RichText::new(format!("{bad} names need fixing")).color(pal.danger));
                     }
                 });
             });
@@ -1532,9 +1473,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
             }
             window("Settings").min_width(560.0).show(ctx, |ui| {
+                let pal = crate::theme::palette();
                 ui.horizontal(|ui| {
                     ui.selectable_value(tab, 0, "General");
-                    ui.selectable_value(tab, 1, "Shortcuts");
+                    ui.selectable_value(tab, 1, "Appearance");
+                    ui.selectable_value(tab, 2, "Shortcuts");
                 });
                 ui.separator();
                 if *tab == 0 {
@@ -1568,9 +1511,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
                     ui.checkbox(&mut app.settings.reopen_last_tabs, "Reopen tabs from last session on launch");
-                    if ui.checkbox(&mut app.settings.liquid_glass, "Liquid Glass translucency (macOS)").changed() {
-                        app.sync_liquid_glass();
-                    }
                     ui.separator();
                     ui.label(egui::RichText::new("Terminal").strong());
                     egui::Grid::new("settings-term").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -1593,6 +1533,55 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.end_row();
                     });
                     note(ui, "For SFTP tabs the terminal opens an ssh session in the same folder.");
+                } else if *tab == 1 {
+                    ui.label(egui::RichText::new("Window").strong());
+                    if ui.checkbox(&mut app.settings.liquid_glass, "Liquid Glass translucency (macOS)").changed() {
+                        app.sync_liquid_glass();
+                    }
+                    note(ui, "Uses a frosted translucent window backdrop behind the sidebar and toolbars on macOS.");
+                    ui.separator();
+                    let render_group = |ui: &mut egui::Ui, heading: &str, themes: &[ThemeId], app: &mut App| {
+                        ui.label(egui::RichText::new(heading).strong());
+                        ui.add_space(4.0);
+                        for row in themes.chunks(3) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for &t in row {
+                                    let selected = app.settings.theme == t;
+                                    let tp = t.palette();
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::new(176.0, 44.0), Sense::click());
+                                    let stroke = if selected {
+                                        Stroke::new(2.0, pal.accent)
+                                    } else if resp.hovered() {
+                                        Stroke::new(1.5, pal.text_dim)
+                                    } else {
+                                        Stroke::new(1.0, pal.line)
+                                    };
+                                    ui.painter().rect(r, CornerRadius::same(8), tp.bg, stroke, StrokeKind::Inside);
+                                    let sw = t.swatches();
+                                    for (si, col) in sw.iter().enumerate() {
+                                        let sr = Rect::from_min_size(Pos2::new(r.left() + 8.0 + (si % 2) as f32 * 10.0, r.center().y - 9.0 + (si / 2) as f32 * 10.0), Vec2::splat(8.5));
+                                        ui.painter().rect(sr, CornerRadius::same(2), *col, Stroke::new(0.5, tp.line), StrokeKind::Inside);
+                                    }
+                                    ui.painter().with_clip_rect(r.shrink2(Vec2::new(6.0, 4.0))).text(
+                                        Pos2::new(r.left() + 34.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        t.title(),
+                                        FontId::proportional(12.5),
+                                        tp.text,
+                                    );
+                                    if resp.clicked() {
+                                        app.settings.theme = t;
+                                        app.apply_theme(ctx);
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    };
+                    render_group(ui, "Light Themes", &ThemeId::LIGHT, app);
+                    ui.add_space(4.0);
+                    render_group(ui, "Dark Themes", &ThemeId::DARK, app);
                 } else {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(filter).hint_text("🔍 Search commands").desired_width(260.0));
@@ -1617,7 +1606,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 let current = app.keymap.shortcut(act);
                                 let rec = *recording == Some(act);
                                 let text = if rec { "Press keys…".to_string() } else if current.is_empty() { "—".to_string() } else { current };
-                                let b = egui::Button::new(egui::RichText::new(text).color(if rec { ACCENT } else { TEXT })).min_size(Vec2::new(120.0, 0.0)).selected(rec);
+                                let b = egui::Button::new(egui::RichText::new(text).color(if rec { pal.accent } else { pal.text })).min_size(Vec2::new(120.0, 0.0)).selected(rec);
                                 if ui.add(b).clicked() {
                                     *recording = if rec { None } else { Some(act) };
                                 }

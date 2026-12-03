@@ -165,6 +165,10 @@ impl NativeMenu {
         let _ = app_menu.append(&quit);
 
         let file = Submenu::new("File", true);
+        for a in [NewWindow, CloseWindow] {
+            add(&file, a);
+        }
+        sep(&file);
         for a in [NewTab, ReopenTab, CloseTab, CloseAllTabs, PinTab] {
             add(&file, a);
         }
@@ -379,6 +383,44 @@ impl NativeMenu {
             }
         }
         self.sync_lists(app, keys_on);
+    }
+
+    /// Updates the menu bar when every window has been closed (app stays alive in Dock).
+    pub fn sync_no_windows(&mut self, app: &App) {
+        let mut cleared: Vec<String> = Vec::new();
+        for t in &mut self.items {
+            let enabled = matches!(t.action, Action::NewWindow | Action::Settings | Action::Connect);
+            let chord = app.keymap.keys(t.action).iter().find(|c| accelerator(c).is_some()).copied();
+            let accel = chord.map(|(m, k)| crate::actions::chord_to_string(m, k)).unwrap_or_default();
+            match &t.entry {
+                Entry::Plain(it) => {
+                    if enabled != t.enabled {
+                        it.set_enabled(enabled);
+                    }
+                    if accel != t.accel {
+                        let _ = it.set_accelerator(chord.as_ref().and_then(accelerator));
+                    }
+                }
+                Entry::Check(it) => {
+                    if enabled != t.enabled {
+                        it.set_enabled(enabled);
+                    }
+                }
+            }
+            if accel != t.accel && chord.is_none() {
+                cleared.push(t.label.clone());
+            }
+            t.enabled = enabled;
+            t.accel = accel;
+        }
+        for (_, it) in &self.sort_items {
+            it.set_enabled(false);
+        }
+        for (_, it) in &self.group_items {
+            it.set_enabled(false);
+        }
+        crate::mac::clear_key_equivalents(&cleared);
+        self.sync_lists(app, true);
     }
 
     /// Rebuilds the Favorites and Workspaces lists when they changed.

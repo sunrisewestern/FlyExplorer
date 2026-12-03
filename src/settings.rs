@@ -190,6 +190,8 @@ pub struct Settings {
     pub folders_first: bool,
     /// Default grouping for newly opened tabs.
     pub default_group_by: GroupBy,
+    /// Color theme.
+    pub theme: crate::theme::ThemeId,
 }
 
 pub fn default_toolbar() -> Vec<String> {
@@ -244,6 +246,7 @@ impl Default for Settings {
             reopen_last_tabs: true,
             folders_first: true,
             default_group_by: GroupBy::None,
+            theme: crate::theme::ThemeId::FinderLight,
         }
     }
 }
@@ -336,12 +339,47 @@ pub struct SavedClosedTab {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowSession {
+    pub sides: [Vec<WsTab>; 2],
+    #[serde(default)]
+    pub current: [usize; 2],
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub pos: Option<[f32; 2]>,
+    #[serde(default)]
+    pub size: Option<[f32; 2]>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Session {
     pub sides: [Vec<WsTab>; 2],
     pub current: [usize; 2],
     pub active: usize,
-    #[serde(default)]
     pub closed: Vec<SavedClosedTab>,
+    pub windows: Vec<WindowSession>,
+}
+
+impl Session {
+    pub fn window_list(&self) -> Vec<WindowSession> {
+        if !self.windows.is_empty() {
+            return self.windows.clone();
+        }
+        if !self.sides[0].is_empty() || !self.sides[1].is_empty() {
+            return vec![WindowSession {
+                sides: self.sides.clone(),
+                current: self.current,
+                active: self.active,
+                pos: None,
+                size: None,
+                maximized: false,
+            }];
+        }
+        Vec::new()
+    }
 }
 
 pub fn load_session() -> Option<Session> {
@@ -371,7 +409,60 @@ mod tests {
         assert!(legacy.liquid_glass);
         assert!(legacy.reopen_last_tabs);
         assert!(legacy.folders_first);
+        assert_eq!(legacy.theme, crate::theme::ThemeId::FinderLight);
         assert_eq!(legacy.visible_columns, ListColumn::default_visible());
         assert_eq!(legacy.col_width(ListColumn::Size), 90.0);
+    }
+
+    #[test]
+    fn session_multi_window_and_legacy_migration() {
+        let legacy_json = r#"{
+            "sides": [[{"path": "/tmp", "pinned": false}], [{"path": "/var", "pinned": true}]],
+            "current": [0, 0],
+            "active": 1
+        }"#;
+        let legacy: Session = serde_json::from_str(legacy_json).unwrap();
+        let migrated = legacy.window_list();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].sides[0][0].path, "/tmp");
+        assert_eq!(migrated[0].sides[1][0].path, "/var");
+        assert!(migrated[0].sides[1][0].pinned);
+        assert_eq!(migrated[0].active, 1);
+        assert_eq!(migrated[0].pos, None);
+        assert_eq!(migrated[0].size, None);
+        assert!(!migrated[0].maximized);
+
+        let multi = Session {
+            windows: vec![
+                WindowSession {
+                    sides: legacy.sides.clone(),
+                    current: [0, 0],
+                    active: 0,
+                    pos: Some([120.0, 80.0]),
+                    size: Some([1400.0, 900.0]),
+                    maximized: false,
+                },
+                WindowSession {
+                    sides: [vec![WsTab { server: None, path: "/Users".into(), pinned: false, view: ViewMode::Icons }], vec![]],
+                    current: [0, 0],
+                    active: 0,
+                    pos: Some([180.0, 140.0]),
+                    size: Some([1100.0, 700.0]),
+                    maximized: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&multi).unwrap();
+        let decoded: Session = serde_json::from_str(&encoded).unwrap();
+        let list = decoded.window_list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].pos, Some([120.0, 80.0]));
+        assert_eq!(list[0].size, Some([1400.0, 900.0]));
+        assert!(!list[0].maximized);
+        assert_eq!(list[1].sides[0][0].path, "/Users");
+        assert_eq!(list[1].pos, Some([180.0, 140.0]));
+        assert_eq!(list[1].size, Some([1100.0, 700.0]));
+        assert!(list[1].maximized);
     }
 }

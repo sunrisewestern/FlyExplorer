@@ -4,7 +4,7 @@
 use crate::actions::Action;
 use crate::favorites::{self, Favorite, Protocol};
 use crate::jobs::{self, lock, Conn, Item, Kind, Msg, Op, Output, Retry, Work};
-use crate::settings::{self, GroupBy, Policy, SavedClosedTab, Session, Settings, ViewMode, Workspace, WsTab};
+use crate::settings::{self, GroupBy, Policy, SavedClosedTab, Session, Settings, ViewMode, WindowSession, Workspace, WsTab};
 use crate::vfs::{self, Entry, Info, LocalVfs, Res, Vfs};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Index, IndexMut};
@@ -460,6 +460,43 @@ pub enum ToolbarDrag {
     Palette(usize),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineKind {
+    Rename { old: String, is_dir: bool },
+    NewFolder,
+    NewFile,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineEdit {
+    pub side: usize,
+    pub dir: String,
+    pub kind: InlineKind,
+    pub text: String,
+    pub init: bool,
+}
+
+pub fn unique_new_name(entries: &[Entry], base: &str, ext: Option<&str>) -> String {
+    let taken = |cand: &str| entries.iter().any(|e| e.name.eq_ignore_ascii_case(cand));
+    let first = match ext {
+        Some(e) => format!("{base}.{e}"),
+        None => base.to_string(),
+    };
+    if !taken(&first) {
+        return first;
+    }
+    for n in 2..=999 {
+        let cand = match ext {
+            Some(e) => format!("{base} {n}.{e}"),
+            None => format!("{base} {n}"),
+        };
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    first
+}
+
 pub enum Dialog {
     Connect {
         fav: Favorite,
@@ -470,9 +507,6 @@ pub enum Dialog {
         error: Option<String>,
         target: Option<u64>,
     },
-    NewFolder { name: String },
-    NewFile { name: String },
-    Rename { old: String, name: String },
     ConfirmDelete { items: Vec<Item> },
     ConfirmEmptyTrash,
     ConfirmRemoveServer { fav: Favorite },
@@ -525,7 +559,7 @@ pub struct App {
     pub favorites: Vec<Favorite>,
     pub settings: Settings,
     settings_dirty: Option<Instant>,
-    session_dirty: Option<Instant>,
+    pub session_dirty: Option<Instant>,
     pub workspaces: Vec<Workspace>,
     pub filter: String,
     pub sync_browsing: bool,
@@ -574,6 +608,16 @@ pub struct App {
     pub ns_view: Option<usize>,
     pub glass_on: bool,
     pub file_icons: Option<egui::TextureHandle>,
+    pub inline_edit: Option<InlineEdit>,
+    pub pending_rename: Option<(usize, String, Instant)>,
+    pub win_pos: Option<[f32; 2]>,
+    pub win_size: [f32; 2],
+    pub win_maximized: bool,
+    pub want_new_window: bool,
+    pub want_close_window: bool,
+    pub is_secondary: bool,
+    pub managed_by_host: bool,
+    pub shared_rev: u64,
 }
 
 fn display_dir(p: &str) -> String {
@@ -618,6 +662,7 @@ impl App {
             if let Ok(handle) = cc.window_handle() {
                 if let RawWindowHandle::AppKit(h) = handle.as_raw() {
                     app.ns_view = Some(h.ns_view.as_ptr() as usize);
+                    app.apply_theme(&cc.egui_ctx);
                     app.sync_liquid_glass();
                 }
             }
@@ -626,7 +671,10 @@ impl App {
     }
 
     pub fn with_ctx(ctx: egui::Context, screenshot: Option<PathBuf>) -> Self {
-        crate::ui::style(&ctx);
+        Self::with_ctx_window(ctx, screenshot, true)
+    }
+
+    pub fn with_ctx_window(ctx: egui::Context, screenshot: Option<PathBuf>, init_global: bool) -> Self {
         let (tx, rx) = channel();
         let home = home_path();
         let right = if std::path::Path::new("/Applications").exists() { "/Applications".to_string() } else { home.clone() };
@@ -635,6 +683,10 @@ impl App {
         let mut settings = Settings::load();
         if settings.visible_columns.is_empty() {
             settings.visible_columns = settings::ListColumn::default_visible();
+        }
+        if init_global {
+            crate::theme::set_active(settings.theme);
+            crate::ui::style(&ctx);
         }
         let keymap = crate::actions::Keymap::new(&settings.shortcuts);
         let sidebar = crate::sidebar::Sidebar::load(&favorites, &settings.collapsed_groups);
@@ -696,22 +748,34 @@ impl App {
             ns_view: None,
             glass_on: false,
             file_icons: None,
+            inline_edit: None,
+            pending_rename: None,
+            win_pos: None,
+            win_size: [1240.0, 760.0],
+            win_maximized: false,
+            want_new_window: false,
+            want_close_window: false,
+            is_secondary: !init_global,
+            managed_by_host: false,
+            shared_rev: 0,
         };
-        if app.screenshot.is_none() {
+        if init_global && app.screenshot.is_none() {
             crate::mac::watch_navigation(app.ctx.clone());
         }
-        app.menu = crate::menu::NativeMenu::new(&app);
-        let restored = if app.screenshot.is_none() && app.settings.reopen_last_tabs {
+        if init_global {
+            app.menu = crate::menu::NativeMenu::new(&app);
+        }
+        let restored = if init_global && app.screenshot.is_none() && app.settings.reopen_last_tabs {
             if let Some(sess) = settings::load_session() {
                 app.closed = sess
                     .closed
-                    .into_iter()
-                    .map(|c| ClosedTab { side: c.side, server: c.server, path: c.path, view: c.view, pinned: c.pinned })
+                    .iter()
+                    .map(|c| ClosedTab { side: c.side, server: c.server.clone(), path: c.path.clone(), view: c.view, pinned: c.pinned })
                     .collect();
-                let ws = Workspace { name: String::new(), sides: sess.sides, current: sess.current, active: sess.active };
-                if !ws.sides[0].is_empty() || !ws.sides[1].is_empty() {
-                    app.open_workspace(&ws);
-                    true
+                let wins = sess.window_list();
+                if let Some(w) = wins.first() {
+                    app.apply_window_session(w);
+                    !w.sides[0].is_empty() || !w.sides[1].is_empty()
                 } else {
                     false
                 }
@@ -739,6 +803,7 @@ impl App {
             return;
         }
         self.settings_dirty.get_or_insert_with(Instant::now);
+        self.shared_rev += 1;
     }
 
     pub fn session_changed(&mut self) {
@@ -748,17 +813,61 @@ impl App {
         self.session_dirty.get_or_insert_with(Instant::now);
     }
 
+    pub fn window_session(&self) -> WindowSession {
+        let ws = self.current_workspace(String::new());
+        WindowSession {
+            sides: ws.sides,
+            current: ws.current,
+            active: ws.active,
+            pos: self.win_pos,
+            size: Some(self.win_size),
+            maximized: self.win_maximized,
+        }
+    }
+
+    pub fn apply_window_session(&mut self, w: &WindowSession) {
+        self.win_pos = w.pos;
+        if let Some(sz) = w.size {
+            if sz[0] >= 200.0 && sz[1] >= 200.0 {
+                self.win_size = sz;
+            }
+        }
+        self.win_maximized = w.maximized;
+        if !w.sides[0].is_empty() || !w.sides[1].is_empty() {
+            let ws = Workspace { name: String::new(), sides: w.sides.clone(), current: w.current, active: w.active };
+            self.open_workspace(&ws);
+        }
+    }
+
     pub fn save_session(&self) {
         if self.screenshot.is_some() {
             return;
         }
-        let ws = self.current_workspace(String::new());
+        let w = self.window_session();
         let closed = self
             .closed
             .iter()
             .map(|c| SavedClosedTab { side: c.side, server: c.server.clone(), path: c.path.clone(), view: c.view, pinned: c.pinned })
             .collect();
-        settings::save_session(&Session { sides: ws.sides, current: ws.current, active: ws.active, closed });
+        settings::save_session(&Session {
+            sides: w.sides.clone(),
+            current: w.current,
+            active: w.active,
+            closed,
+            windows: vec![w],
+        });
+    }
+
+    pub fn apply_theme(&self, ctx: &egui::Context) {
+        crate::theme::set_active(self.settings.theme);
+        crate::ui::apply_visuals(ctx, self.settings.theme);
+        #[cfg(target_os = "macos")]
+        if self.screenshot.is_none() {
+            crate::mac::apply_appearance_all(self.settings.theme.is_dark());
+            if let Some(ptr) = self.ns_view {
+                crate::mac::apply_appearance(ptr as *mut std::ffi::c_void, self.settings.theme.is_dark());
+            }
+        }
     }
 
     pub fn sync_liquid_glass(&mut self) {
@@ -807,6 +916,7 @@ impl App {
     pub fn save_sidebar(&mut self) {
         if self.screenshot.is_none() {
             self.sidebar.save();
+            self.shared_rev += 1;
         }
     }
 
@@ -869,6 +979,10 @@ impl App {
             let _ = tx.send(Msg::Listed { uid, seq, path, result, select });
             ctx.request_repaint();
         });
+        if self.inline_edit.as_ref().map(|e| e.side == self.active).unwrap_or(false) {
+            self.inline_edit = None;
+        }
+        self.pending_rename = None;
         self.session_changed();
     }
 
@@ -1568,6 +1682,7 @@ impl App {
             }
         }
         self.sidebar.reconcile(&self.favorites);
+        self.shared_rev += 1;
         Some(id)
     }
 
@@ -1865,9 +1980,28 @@ impl App {
             self.settings.save();
             self.settings_dirty = None;
         }
-        if self.session_dirty.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(false) {
+        if !self.managed_by_host && self.session_dirty.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(false) {
             self.save_session();
             self.session_dirty = None;
+        }
+        if let Some((side, name, at)) = self.pending_rename.clone() {
+            if self.dialog.is_some()
+                || self.drag.is_some()
+                || self.inline_edit.is_some()
+                || self.active != side
+                || self.panes[side].selected.len() != 1
+                || !self.panes[side].selected.contains(&name)
+            {
+                self.pending_rename = None;
+            } else {
+                let delay = Duration::from_millis(450);
+                if at.elapsed() >= delay {
+                    self.pending_rename = None;
+                    self.start_rename(side);
+                } else {
+                    self.ctx.request_repaint_after(delay.saturating_sub(at.elapsed()));
+                }
+            }
         }
     }
 
@@ -2126,7 +2260,7 @@ impl App {
     // -------------------------------------------------------------- keyboard
 
     pub fn keys(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || ctx.memory(|m| m.focused().is_some()) {
+        if self.dialog.is_some() || self.inline_edit.is_some() || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
         let a = self.active;
@@ -2248,13 +2382,83 @@ impl App {
 
     pub fn start_rename(&mut self, side: usize) {
         let p = &self.panes[side];
+        if p.blank {
+            return;
+        }
         let items = p.target_items();
         if items.len() == 1 {
-            let old = items[0].name.clone();
-            self.dialog = Some(Dialog::Rename { name: old.clone(), old });
+            let item = &items[0];
+            self.pending_rename = None;
+            self.inline_edit = Some(InlineEdit {
+                side,
+                dir: p.path.clone(),
+                kind: InlineKind::Rename { old: item.name.clone(), is_dir: item.is_dir },
+                text: item.name.clone(),
+                init: true,
+            });
         } else if items.len() > 1 {
             self.open_multi_rename(side);
         }
+    }
+
+    pub fn start_inline_new(&mut self, side: usize, folder: bool) {
+        let p = &self.panes[side];
+        if p.blank {
+            return;
+        }
+        let (kind, text) = if folder {
+            (InlineKind::NewFolder, unique_new_name(&p.entries, "untitled folder", None))
+        } else {
+            (InlineKind::NewFile, unique_new_name(&p.entries, "untitled", Some("txt")))
+        };
+        self.pending_rename = None;
+        self.inline_edit = Some(InlineEdit {
+            side,
+            dir: p.path.clone(),
+            kind,
+            text,
+            init: true,
+        });
+    }
+
+    pub fn commit_inline_edit(&mut self) {
+        let Some(edit) = self.inline_edit.take() else { return };
+        let name = edit.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if name.contains('/') || name == "." || name == ".." {
+            self.show_dialog(Dialog::Message("Names cannot contain `/` or be `.` or `..`.".into()));
+            return;
+        }
+        if self.panes[edit.side].path != edit.dir {
+            return;
+        }
+        match edit.kind {
+            InlineKind::Rename { old, .. } => {
+                if name != old {
+                    self.rename_batch(edit.side, vec![(old.clone(), name)], &format!("Rename of “{old}”"));
+                }
+            }
+            InlineKind::NewFolder => {
+                if self.panes[edit.side].entries.iter().any(|e| e.name == name) {
+                    self.show_dialog(Dialog::Message(format!("“{name}” already exists in this folder.")));
+                    return;
+                }
+                self.new_folder(edit.side, name);
+            }
+            InlineKind::NewFile => {
+                if self.panes[edit.side].entries.iter().any(|e| e.name == name) {
+                    self.show_dialog(Dialog::Message(format!("“{name}” already exists in this folder.")));
+                    return;
+                }
+                self.new_file(edit.side, name);
+            }
+        }
+    }
+
+    pub fn cancel_inline_edit(&mut self) {
+        self.inline_edit = None;
     }
 
     pub fn open_multi_rename(&mut self, side: usize) {
@@ -2702,7 +2906,7 @@ impl App {
             // an empty panel: only what makes or finds a tab
             return matches!(
                 action,
-                NewTab | ReopenTab | Connect | Settings | QuickOpen | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
+                NewWindow | CloseWindow | NewTab | ReopenTab | Connect | Settings | QuickOpen | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
             ) && match action {
                 ReopenTab => !self.closed.is_empty(),
                 Undo => !self.undo.is_empty(),
@@ -2797,6 +3001,8 @@ impl App {
         }
         let a = self.active;
         match action {
+            NewWindow => self.want_new_window = true,
+            CloseWindow => self.want_close_window = true,
             NewTab => self.new_tab(a),
             ReopenTab => self.reopen_tab(),
             CloseAllTabs => self.close_all_tabs(a),
@@ -2836,8 +3042,8 @@ impl App {
                 let next = if action == NextTab { (cur + 1) % n } else { (cur + n - 1) % n };
                 self.select_tab(a, next);
             }
-            NewFolder => self.dialog = Some(Dialog::NewFolder { name: "untitled folder".into() }),
-            NewFile => self.dialog = Some(Dialog::NewFile { name: "untitled.txt".into() }),
+            NewFolder => self.start_inline_new(a, true),
+            NewFile => self.start_inline_new(a, false),
             Open => {
                 let items = self.panes[a].target_items();
                 if items.len() == 1 {
@@ -3222,6 +3428,235 @@ pub fn open_connection(f: &Favorite) -> Res<(Box<dyn Vfs>, String)> {
         v.home()?
     };
     Ok((v, start))
+}
+
+/// Owns all open FlyExplorer windows and keeps the app alive when every window is closed.
+pub struct AppHost {
+    pub root: App,
+    pub root_visible: bool,
+    pub extras: Vec<(egui::ViewportId, App)>,
+    next_win_id: u64,
+    /// `0` = root window, `1 + i` = `extras[i]`.
+    pub focused: usize,
+    pub quitting: bool,
+    pub pending_root_geom: Option<(Option<[f32; 2]>, [f32; 2], bool)>,
+    last_glass: bool,
+    last_theme: crate::theme::ThemeId,
+    last_shared_rev: u64,
+    pub session_dirty: Option<Instant>,
+    pub extras_need_glass: bool,
+}
+
+impl AppHost {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
+        let mut root = App::new(cc, screenshot.clone());
+        root.managed_by_host = true;
+        #[cfg(target_os = "macos")]
+        if screenshot.is_none() {
+            crate::mac::watch_reopen(cc.egui_ctx.clone());
+        }
+        let last_glass = root.settings.liquid_glass;
+        let last_theme = root.settings.theme;
+        let last_shared_rev = root.shared_rev;
+        let mut host = Self {
+            root,
+            root_visible: true,
+            extras: Vec::new(),
+            next_win_id: 1,
+            focused: 0,
+            quitting: false,
+            pending_root_geom: None,
+            last_glass,
+            last_theme,
+            last_shared_rev,
+            session_dirty: None,
+            extras_need_glass: false,
+        };
+        if screenshot.is_none() && host.root.settings.reopen_last_tabs {
+            if let Some(sess) = settings::load_session() {
+                for ws in sess.window_list().into_iter().skip(1) {
+                    host.open_new_window(&cc.egui_ctx, Some(ws));
+                }
+            }
+        }
+        host.focused = 0;
+        host
+    }
+
+    pub fn reopen_last_window(&mut self, ctx: &egui::Context) {
+        if !self.root_visible {
+            self.root_visible = true;
+            self.focused = 0;
+            self.pending_root_geom = Some((self.root.win_pos, self.root.win_size, self.root.win_maximized));
+            #[cfg(target_os = "macos")]
+            crate::mac::activate_app();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.extras_need_glass = true;
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn open_new_window(&mut self, ctx: &egui::Context, initial: Option<WindowSession>) {
+        if !self.root_visible {
+            if let Some(ws) = initial.as_ref() {
+                self.root.apply_window_session(ws);
+                self.pending_root_geom = Some((ws.pos, self.root.win_size, ws.maximized));
+            } else {
+                let mut fresh = App::with_ctx_window(ctx.clone(), None, false);
+                fresh.menu = self.root.menu.take();
+                fresh.ns_view = self.root.ns_view.take();
+                fresh.file_icons = self.root.file_icons.clone();
+                fresh.closed = std::mem::take(&mut self.root.closed);
+                fresh.win_pos = self.root.win_pos;
+                fresh.win_size = self.root.win_size;
+                fresh.win_maximized = self.root.win_maximized;
+                fresh.glass_on = self.root.glass_on;
+                fresh.settings = self.root.settings.clone();
+                fresh.favorites = self.root.favorites.clone();
+                fresh.sidebar = self.root.sidebar.clone();
+                fresh.workspaces = self.root.workspaces.clone();
+                fresh.keymap = self.root.keymap.clone();
+                fresh.shared_rev = self.last_shared_rev;
+                fresh.is_secondary = false;
+                fresh.managed_by_host = true;
+                self.root = fresh;
+                self.pending_root_geom = Some((self.root.win_pos, self.root.win_size, self.root.win_maximized));
+            }
+            self.root_visible = true;
+            self.focused = 0;
+            #[cfg(target_os = "macos")]
+            crate::mac::activate_app();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.extras_need_glass = true;
+            ctx.request_repaint();
+            return;
+        }
+        let interactive = initial.is_none();
+        let id = self.next_win_id;
+        self.next_win_id += 1;
+        let vp_id = egui::ViewportId::from_hash_of(("fly-window", id));
+        let mut win = App::with_ctx_window(ctx.clone(), None, false);
+        win.is_secondary = true;
+        win.managed_by_host = true;
+        win.glass_on = self.root.glass_on;
+        win.settings = self.root.settings.clone();
+        win.favorites = self.root.favorites.clone();
+        win.sidebar = self.root.sidebar.clone();
+        win.workspaces = self.root.workspaces.clone();
+        win.keymap = self.root.keymap.clone();
+        win.shared_rev = self.last_shared_rev;
+
+        if let Some(ws) = initial {
+            win.apply_window_session(&ws);
+        } else {
+            let src = self.focused_app();
+            win.win_size = src.win_size;
+            win.win_pos = src.win_pos.map(|p| [p[0] + 28.0, p[1] + 28.0]);
+        }
+        self.extras.push((vp_id, win));
+        self.focused = self.extras.len();
+        self.session_dirty.get_or_insert_with(Instant::now);
+        self.extras_need_glass = true;
+        if interactive {
+            #[cfg(target_os = "macos")]
+            crate::mac::activate_app();
+        }
+        ctx.request_repaint();
+    }
+
+    pub fn focused_app(&self) -> &App {
+        if self.focused == 0 {
+            &self.root
+        } else {
+            self.extras.get(self.focused - 1).map(|(_, a)| a).unwrap_or(&self.root)
+        }
+    }
+
+    pub fn save_all_sessions(&self) {
+        if self.root.screenshot.is_some() {
+            return;
+        }
+        let mut windows = Vec::new();
+        if self.root_visible {
+            windows.push(self.root.window_session());
+            for (_, a) in &self.extras {
+                windows.push(a.window_session());
+            }
+        } else {
+            windows.push(self.root.window_session());
+        }
+        let first = windows.first().cloned().unwrap_or_else(|| self.root.window_session());
+        let closed = self
+            .root
+            .closed
+            .iter()
+            .map(|c| SavedClosedTab { side: c.side, server: c.server.clone(), path: c.path.clone(), view: c.view, pinned: c.pinned })
+            .collect();
+        settings::save_session(&Session {
+            sides: first.sides,
+            current: first.current,
+            active: first.active,
+            closed,
+            windows,
+        });
+    }
+
+    pub fn sync_shared(&mut self) {
+        let mut src_rev = self.last_shared_rev;
+        let mut src_idx: Option<usize> = None;
+        if self.root.shared_rev > src_rev {
+            src_rev = self.root.shared_rev;
+            src_idx = Some(0);
+        }
+        for (i, (_, a)) in self.extras.iter().enumerate() {
+            if a.shared_rev > src_rev {
+                src_rev = a.shared_rev;
+                src_idx = Some(i + 1);
+            }
+        }
+        if let Some(idx) = src_idx {
+            let (settings, favorites, sidebar, workspaces, keymap) = {
+                let s = if idx == 0 { &self.root } else { &self.extras[idx - 1].1 };
+                (s.settings.clone(), s.favorites.clone(), s.sidebar.clone(), s.workspaces.clone(), s.keymap.clone())
+            };
+            self.last_shared_rev = src_rev;
+            self.root.shared_rev = src_rev;
+            if idx != 0 {
+                self.root.settings = settings.clone();
+                self.root.favorites = favorites.clone();
+                self.root.sidebar = sidebar.clone();
+                self.root.workspaces = workspaces.clone();
+                self.root.keymap = keymap.clone();
+            }
+            for (i, (_, a)) in self.extras.iter_mut().enumerate() {
+                a.shared_rev = src_rev;
+                if idx != i + 1 {
+                    a.settings = settings.clone();
+                    a.favorites = favorites.clone();
+                    a.sidebar = sidebar.clone();
+                    a.workspaces = workspaces.clone();
+                    a.keymap = keymap.clone();
+                }
+            }
+            if settings.theme != self.last_theme {
+                self.last_theme = settings.theme;
+                self.root.apply_theme(&self.root.ctx);
+            }
+            if settings.liquid_glass != self.last_glass {
+                self.last_glass = settings.liquid_glass;
+                #[cfg(target_os = "macos")]
+                let active = crate::mac::apply_liquid_glass_all(settings.liquid_glass);
+                #[cfg(not(target_os = "macos"))]
+                let active = false;
+                self.root.glass_on = active;
+                for (_, a) in &mut self.extras {
+                    a.glass_on = active;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

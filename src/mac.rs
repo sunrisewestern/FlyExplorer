@@ -20,6 +20,11 @@ type Sel = *mut c_void;
 #[link(name = "objc")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
+    fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra_bytes: usize) -> Id;
+    fn objc_registerClassPair(cls: Id);
+    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
+    fn object_getClass(obj: Id) -> Id;
+    fn class_getName(cls: Id) -> *const c_char;
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> *mut c_void;
@@ -574,15 +579,17 @@ mod tests {
     }
 }
 
-// ------------------------------------------------------------------ back / forward from the mouse
+// ------------------------------------------------------------------ back / forward & drag events from AppKit
 
 static NAV_BACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static NAV_FORWARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_DRAG_EVENT: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
-/// Watches the app's events for the mouse's back and forward buttons (buttons 4 and 5) and
-/// for swipe gestures, which mouse utilities such as SteerMouse or Logitech Options send for
-/// those buttons. `take_nav` reads what came in. Call once, on the main thread.
+/// Watches the app's events for the mouse's back and forward buttons (buttons 4 and 5),
+/// swipe gestures, and left-mouse-dragged events (used to initiate native macOS drag-out
+/// sessions). Call once, on the main thread.
 pub fn watch_navigation(ctx: egui::Context) {
+    const LEFT_MOUSE_DRAGGED: u64 = 6;
     const SWIPE: u64 = 31;
     const OTHER_DOWN: u64 = 25;
     let debug = std::env::var_os("FLYEXPLORER_DEBUG_INPUT").is_some();
@@ -591,10 +598,22 @@ pub fn watch_navigation(ctx: egui::Context) {
             return event;
         }
         unsafe {
+            let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            let release: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
             let kind: unsafe extern "C" fn(Id, Sel) -> u64 = std::mem::transmute(objc_msgSend as *const ());
             let num: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
             let float: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc_msgSend as *const ());
             let t = kind(event, sel("type"));
+            if t == LEFT_MOUSE_DRAGGED {
+                if let Ok(mut guard) = LAST_DRAG_EVENT.lock() {
+                    if *guard != 0 {
+                        release(*guard as Id, sel("release"));
+                    }
+                    send0(event, sel("retain"));
+                    *guard = event as usize;
+                }
+                return event;
+            }
             let mut hit = None;
             if t == OTHER_DOWN {
                 let b = num(event, sel("buttonNumber"));
@@ -634,7 +653,7 @@ pub fn watch_navigation(ctx: egui::Context) {
     });
     unsafe {
         let add: unsafe extern "C" fn(Id, Sel, u64, *const c_void) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        let mask: u64 = (1 << SWIPE) | (1 << OTHER_DOWN);
+        let mask: u64 = (1 << LEFT_MOUSE_DRAGGED) | (1 << SWIPE) | (1 << OTHER_DOWN);
         let block: &block2::Block<dyn Fn(*mut c_void) -> *mut c_void> = &handler;
         let _monitor = add(class("NSEvent"), sel("addLocalMonitorForEventsMatchingMask:handler:"), mask, block as *const _ as *const c_void);
     }
@@ -647,7 +666,21 @@ pub fn take_nav() -> (u32, u32) {
     (NAV_BACK.swap(0, std::sync::atomic::Ordering::SeqCst), NAV_FORWARD.swap(0, std::sync::atomic::Ordering::SeqCst))
 }
 
-// ------------------------------------------------------------------ Liquid Glass backdrop
+// ------------------------------------------------------------------ native macOS drag-out
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSSize {
+    w: f64,
+    h: f64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -658,7 +691,327 @@ struct NSRect {
     h: f64,
 }
 
-static GLASS_VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub enum ExternalDragItem {
+    Local { path: PathBuf, is_dir: bool },
+    Remote { conn: crate::jobs::Conn, path: String, name: String, is_dir: bool },
+}
+
+struct RemotePromise {
+    conn: crate::jobs::Conn,
+    path: String,
+    name: String,
+    is_dir: bool,
+}
+
+static PROMISES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, RemotePromise>>> = std::sync::OnceLock::new();
+static DRAG_CLASSES: std::sync::Once = std::sync::Once::new();
+static PROMISE_QUEUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn promises_map() -> &'static std::sync::Mutex<std::collections::HashMap<usize, RemotePromise>> {
+    PROMISES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn download_remote_tree(conn: &crate::jobs::Conn, remote_path: &str, is_dir: bool, dest: &Path) -> Res<()> {
+    if !is_dir {
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        return crate::jobs::lock(conn).download(remote_path, dest, &mut |_| {});
+    }
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let children = crate::jobs::lock(conn).list(remote_path)?;
+    for entry in children {
+        let child_remote = crate::vfs::join(remote_path, &entry.name);
+        let child_local = dest.join(&entry.name);
+        download_remote_tree(conn, &child_remote, entry.is_dir, &child_local)?;
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn drag_source_mask(_this: Id, _sel: Sel, _session: Id, context: isize) -> usize {
+    if context == 0 { 1 } else { usize::MAX } // NSDragOperationCopy outside app
+}
+
+unsafe extern "C" fn drag_source_ended(_this: Id, _sel: Sel, _session: Id, _pt: NSPoint, _op: usize) {}
+
+unsafe extern "C" fn promise_file_name(this: Id, _sel: Sel, _provider: Id, _type: Id) -> Id {
+    let name = promises_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|p| p.name.clone()))
+        .unwrap_or_else(|| "file".to_string());
+    let cf = CFString::new(&name);
+    let ptr = cf.as_concrete_TypeRef() as Id;
+    unsafe {
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        send0(send0(ptr, sel("retain")), sel("autorelease"))
+    }
+}
+
+unsafe extern "C" fn promise_op_queue(_this: Id, _sel: Sel, _provider: Id) -> Id {
+    PROMISE_QUEUE.load(std::sync::atomic::Ordering::SeqCst) as Id
+}
+
+unsafe extern "C" fn promise_write_to_url(this: Id, _sel: Sel, _provider: Id, url: Id, completion: Id) {
+    let promise = promises_map().lock().ok().and_then(|mut m| m.remove(&(this as usize)));
+    let dest = if url.is_null() {
+        None
+    } else {
+        unsafe { CFURL::wrap_under_get_rule(url as CFURLRef) }.to_path()
+    };
+    let res = match (promise, dest) {
+        (Some(p), Some(d)) => download_remote_tree(&p.conn, &p.path, p.is_dir, &d),
+        _ => Err("Invalid destination for dragged file".into()),
+    };
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        if !completion.is_null() {
+            let block = block2::RcBlock::copy(completion as *mut block2::Block<dyn Fn(Id)>);
+            let err_id = match res {
+                Ok(()) => std::ptr::null_mut(),
+                Err(msg) => {
+                    let err_fn: unsafe extern "C" fn(Id, Sel, Id, isize, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+                    let dict_fn: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+                    let dom = CFString::new("FlyExplorer");
+                    let key = CFString::new("NSLocalizedDescription");
+                    let val = CFString::new(&msg);
+                    let info = dict_fn(class("NSDictionary"), sel("dictionaryWithObject:forKey:"), val.as_concrete_TypeRef() as Id, key.as_concrete_TypeRef() as Id);
+                    err_fn(class("NSError"), sel("errorWithDomain:code:userInfo:"), dom.as_concrete_TypeRef() as Id, 1, info)
+                }
+            };
+            if let Some(b) = block {
+                b.call((err_id,));
+            }
+        }
+        let _ = send0(this, sel("autorelease"));
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+fn ensure_drag_classes() {
+    DRAG_CLASSES.call_once(|| unsafe {
+        let obj_cls = class("NSObject");
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let set_isize: unsafe extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc_msgSend as *const ());
+        let q = send0(send0(class("NSOperationQueue"), sel("alloc")), sel("init"));
+        if !q.is_null() {
+            set_isize(q, sel("setMaxConcurrentOperationCount:"), 2);
+            PROMISE_QUEUE.store(q as usize, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        let src = objc_allocateClassPair(obj_cls, c"FlyDragSource".as_ptr(), 0);
+        if !src.is_null() {
+            class_addMethod(src, sel("draggingSession:sourceOperationMaskForDraggingContext:"), drag_source_mask as *const c_void, c"Q@:@q".as_ptr());
+            class_addMethod(src, sel("draggingSession:endedAtPoint:operation:"), drag_source_ended as *const c_void, c"v@:@{CGPoint=dd}Q".as_ptr());
+            objc_registerClassPair(src);
+        }
+
+        let del = objc_allocateClassPair(obj_cls, c"FlyFilePromiseDelegate".as_ptr(), 0);
+        if !del.is_null() {
+            class_addMethod(del, sel("filePromiseProvider:fileNameForType:"), promise_file_name as *const c_void, c"@@:@@".as_ptr());
+            class_addMethod(del, sel("operationQueueForFilePromiseProvider:"), promise_op_queue as *const c_void, c"@@:@".as_ptr());
+            class_addMethod(del, sel("filePromiseProvider:writePromiseToURL:completionHandler:"), promise_write_to_url as *const c_void, c"v@:@@@".as_ptr());
+            objc_registerClassPair(del);
+        }
+    });
+}
+
+fn uti_for_name(name: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "public.folder".into();
+    }
+    let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("");
+    if !ext.is_empty() {
+        let ut_cls = class("UTType");
+        if !ut_cls.is_null() {
+            unsafe {
+                let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+                let by_ext: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+                let ext_cf = CFString::new(ext);
+                let ut = by_ext(ut_cls, sel("typeWithFilenameExtension:"), ext_cf.as_concrete_TypeRef() as Id);
+                if !ut.is_null() {
+                    let ident = send0(ut, sel("identifier"));
+                    if !ident.is_null() {
+                        return CFString::wrap_under_get_rule(ident as CFStringRef).to_string();
+                    }
+                }
+            }
+        }
+    }
+    "public.data".into()
+}
+
+/// Returns the `contentView` (`NSView*`) of the current macOS key window, if any.
+pub fn window_ns_view_for_key() -> Option<*mut c_void> {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let app = send0(class("NSApplication"), sel("sharedApplication"));
+        let win = if app.is_null() { std::ptr::null_mut() } else { send0(app, sel("keyWindow")) };
+        let cv = if win.is_null() { std::ptr::null_mut() } else { send0(win, sel("contentView")) };
+        objc_autoreleasePoolPop(pool);
+        if cv.is_null() { None } else { Some(cv) }
+    }
+}
+
+/// Starts a native macOS AppKit drag session (`NSDraggingSession`) for local URLs and/or
+/// remote file promises (`NSFilePromiseProvider`) so items can be dropped onto Finder or
+/// any other macOS application.
+pub fn start_external_drag(ns_view: *mut c_void, items: Vec<ExternalDragItem>) -> bool {
+    if ns_view.is_null() || items.is_empty() {
+        return false;
+    }
+    let event = match LAST_DRAG_EVENT.lock() {
+        Ok(g) if *g != 0 => *g as Id,
+        _ => return false,
+    };
+    ensure_drag_classes();
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send1_void: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
+        let set_size: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc_msgSend as *const ());
+        let init_promise: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let set_frame: unsafe extern "C" fn(Id, Sel, NSRect, Id) = std::mem::transmute(objc_msgSend as *const ());
+        let pt_fn: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc_msgSend as *const ());
+        let conv_pt: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint = std::mem::transmute(objc_msgSend as *const ());
+        let begin_drag: unsafe extern "C" fn(Id, Sel, Id, Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+
+        let ev_win = send0(event, sel("window"));
+        let ev_view = if ev_win.is_null() { std::ptr::null_mut() } else { send0(ev_win, sel("contentView")) };
+        let target_view = if ev_view.is_null() { ns_view } else { ev_view };
+
+        let win_pt = pt_fn(event, sel("locationInWindow"));
+        let view_pt = conv_pt(target_view, sel("convertPoint:fromView:"), win_pt, std::ptr::null_mut());
+        let ws = send0(class("NSWorkspace"), sel("sharedWorkspace"));
+        let arr = send0(send0(send0(class("NSMutableArray"), sel("alloc")), sel("init")), sel("autorelease"));
+
+        for (idx, it) in items.into_iter().enumerate() {
+            let offset = (idx as f64) * 3.0;
+            let frame = NSRect { x: view_pt.x - 16.0 + offset, y: view_pt.y - 16.0 - offset, w: 32.0, h: 32.0 };
+            let (writer, icon): (Id, Id) = match it {
+                ExternalDragItem::Local { path, is_dir } => {
+                    let Some(url) = CFURL::from_path(&path, is_dir) else { continue };
+                    let raw = send0(send0(url.as_concrete_TypeRef() as Id, sel("retain")), sel("autorelease"));
+                    let pstr = CFString::new(&path.to_string_lossy());
+                    let ic = send1(ws, sel("iconForFile:"), pstr.as_concrete_TypeRef() as Id);
+                    (raw, ic)
+                }
+                ExternalDragItem::Remote { conn, path, name, is_dir } => {
+                    let del_cls = class("FlyFilePromiseDelegate");
+                    if del_cls.is_null() {
+                        continue;
+                    }
+                    let del = send0(send0(del_cls, sel("alloc")), sel("init"));
+                    if let Ok(mut map) = promises_map().lock() {
+                        map.insert(del as usize, RemotePromise { conn, path, name: name.clone(), is_dir });
+                    }
+                    let uti = CFString::new(&uti_for_name(&name, is_dir));
+                    let prov = init_promise(send0(class("NSFilePromiseProvider"), sel("alloc")), sel("initWithFileType:delegate:"), uti.as_concrete_TypeRef() as Id, del);
+                    let ftype = if is_dir {
+                        CFString::new("public.folder")
+                    } else {
+                        let ext = Path::new(&name).extension().and_then(|s| s.to_str()).unwrap_or("");
+                        CFString::new(if ext.is_empty() { "public.data" } else { ext })
+                    };
+                    let ic = send1(ws, sel("iconForFileType:"), ftype.as_concrete_TypeRef() as Id);
+                    (send0(prov, sel("autorelease")), ic)
+                }
+            };
+            if writer.is_null() {
+                continue;
+            }
+            if !icon.is_null() {
+                set_size(icon, sel("setSize:"), NSSize { w: 32.0, h: 32.0 });
+            }
+            let drag_item = send1(send0(class("NSDraggingItem"), sel("alloc")), sel("initWithPasteboardWriter:"), writer);
+            if !drag_item.is_null() {
+                set_frame(drag_item, sel("setDraggingFrame:contents:"), frame, icon);
+                send1_void(arr, sel("addObject:"), send0(drag_item, sel("autorelease")));
+            }
+        }
+
+        let count_fn: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const ());
+        let ok = if count_fn(arr, sel("count")) > 0 {
+            let src_cls = class("FlyDragSource");
+            let src = send0(send0(send0(src_cls, sel("alloc")), sel("init")), sel("autorelease"));
+            let session = begin_drag(target_view, sel("beginDraggingSessionWithItems:event:source:"), arr, event, src);
+            !session.is_null()
+        } else {
+            false
+        };
+        objc_autoreleasePoolPop(pool);
+        ok
+    }
+}
+
+// ------------------------------------------------------------------ Dock reopen (when all windows closed)
+
+static REOPEN_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REOPEN_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+static REOPEN_INIT: std::sync::Once = std::sync::Once::new();
+
+unsafe extern "C" fn handle_reopen(_this: Id, _sel: Sel, _app: Id, has_visible: i8) -> i8 {
+    if has_visible == 0 {
+        REOPEN_APP.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(ctx) = REOPEN_CTX.get() {
+            ctx.request_repaint();
+        }
+    }
+    0
+}
+
+/// Registers `applicationShouldHandleReopen:hasVisibleWindows:` on `NSApp`'s delegate
+/// so clicking the Dock icon while all windows are closed restores the last closed window.
+pub fn watch_reopen(ctx: egui::Context) {
+    let _ = REOPEN_CTX.set(ctx);
+    REOPEN_INIT.call_once(|| unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let app = send0(class("NSApplication"), sel("sharedApplication"));
+        let delegate = if app.is_null() { std::ptr::null_mut() } else { send0(app, sel("delegate")) };
+        if !delegate.is_null() {
+            let cls = object_getClass(delegate);
+            if !cls.is_null() {
+                class_addMethod(
+                    cls,
+                    sel("applicationShouldHandleReopen:hasVisibleWindows:"),
+                    handle_reopen as *const c_void,
+                    c"c@:@c".as_ptr(),
+                );
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    });
+}
+
+pub fn take_reopen() -> bool {
+    REOPEN_APP.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Brings the app to the foreground on macOS (e.g. after reopening a hidden window).
+pub fn activate_app() {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let set_bool: unsafe extern "C" fn(Id, Sel, i8) = std::mem::transmute(objc_msgSend as *const ());
+        let app = send0(class("NSApplication"), sel("sharedApplication"));
+        if !app.is_null() {
+            set_bool(app, sel("activateIgnoringOtherApps:"), 1);
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+// ------------------------------------------------------------------ Liquid Glass backdrop
+
+static GLASS_VIEWS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> = std::sync::OnceLock::new();
+
+fn glass_map() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+    GLASS_VIEWS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
 
 /// Whether macOS Reduce Transparency is turned on in Accessibility settings.
 pub fn reduce_transparency() -> bool {
@@ -723,6 +1076,12 @@ pub fn apply_liquid_glass(ns_view: *mut c_void, enabled: bool) -> bool {
         let window = send0(ns_view, sel("window"));
         let superview = send0(ns_view, sel("superview"));
 
+        let mut glass = glass_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(ns_view as usize)).copied())
+            .unwrap_or(0) as Id;
+
         if active {
             if !window.is_null() {
                 set_bool(window, sel("setOpaque:"), 0);
@@ -732,7 +1091,9 @@ pub fn apply_liquid_glass(ns_view: *mut c_void, enabled: bool) -> bool {
             set_bool(ns_view, sel("setWantsLayer:"), 1);
             set_layers_opaque(ns_view, 0);
 
-            let mut glass = GLASS_VIEW.load(std::sync::atomic::Ordering::SeqCst) as Id;
+            if !glass.is_null() && send0(glass, sel("superview")) != superview {
+                glass = std::ptr::null_mut();
+            }
             if glass.is_null() && !superview.is_null() {
                 let bounds = get_rect(superview, sel("bounds"));
                 let glass_cls = class("NSGlassEffectView");
@@ -757,14 +1118,15 @@ pub fn apply_liquid_glass(ns_view: *mut c_void, enabled: bool) -> bool {
                 if !glass.is_null() {
                     set_usize(glass, sel("setAutoresizingMask:"), 18); // WidthSizable | HeightSizable
                     add_sub(superview, sel("addSubview:positioned:relativeTo:"), glass, -1, ns_view); // NSWindowBelow
-                    GLASS_VIEW.store(glass as usize, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(mut m) = glass_map().lock() {
+                        m.insert(ns_view as usize, glass as usize);
+                    }
                 }
             }
             if !glass.is_null() {
                 set_bool(glass, sel("setHidden:"), 0);
             }
         } else {
-            let glass = GLASS_VIEW.load(std::sync::atomic::Ordering::SeqCst) as Id;
             if !glass.is_null() {
                 set_bool(glass, sel("setHidden:"), 1);
             }
@@ -778,4 +1140,100 @@ pub fn apply_liquid_glass(ns_view: *mut c_void, enabled: bool) -> bool {
         objc_autoreleasePoolPop(pool);
     }
     active
+}
+
+/// Applies Liquid Glass across all visible `WinitView` windows in the application.
+pub fn apply_liquid_glass_all(enabled: bool) -> bool {
+    let mut views: Vec<Id> = Vec::new();
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let get_bool: unsafe extern "C" fn(Id, Sel) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+        let count: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const ());
+        let at: unsafe extern "C" fn(Id, Sel, usize) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let app = send0(class("NSApplication"), sel("sharedApplication"));
+        let wins = if app.is_null() { std::ptr::null_mut() } else { send0(app, sel("windows")) };
+        if !wins.is_null() {
+            for i in 0..count(wins, sel("count")) {
+                let win = at(wins, sel("objectAtIndex:"), i);
+                if win.is_null() || get_bool(win, sel("isVisible")) == 0 {
+                    continue;
+                }
+                let cv = send0(win, sel("contentView"));
+                if cv.is_null() {
+                    continue;
+                }
+                let cls_name = std::ffi::CStr::from_ptr(class_getName(object_getClass(cv))).to_string_lossy();
+                if cls_name == "WinitView" {
+                    views.push(cv);
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    let mut any = enabled && !reduce_transparency();
+    for cv in views {
+        any = apply_liquid_glass(cv, enabled);
+    }
+    any
+}
+
+/// Sets the macOS window appearance (`NSAppearanceNameDarkAqua` or `NSAppearanceNameAqua`).
+pub fn apply_appearance(ns_view: *mut c_void, dark: bool) {
+    if ns_view.is_null() {
+        return;
+    }
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let set_id: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
+        let win = send0(ns_view, sel("window"));
+        if !win.is_null() {
+            let name = CFString::new(if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" });
+            let app_cls = class("NSAppearance");
+            let appearance = if app_cls.is_null() {
+                std::ptr::null_mut()
+            } else {
+                send1(app_cls, sel("appearanceNamed:"), name.as_concrete_TypeRef() as Id)
+            };
+            if !appearance.is_null() {
+                set_id(win, sel("setAppearance:"), appearance);
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+/// Applies light/dark macOS appearance to all `WinitView` windows in the application.
+pub fn apply_appearance_all(dark: bool) {
+    let mut views: Vec<Id> = Vec::new();
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let count: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const ());
+        let at: unsafe extern "C" fn(Id, Sel, usize) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let app = send0(class("NSApplication"), sel("sharedApplication"));
+        let wins = if app.is_null() { std::ptr::null_mut() } else { send0(app, sel("windows")) };
+        if !wins.is_null() {
+            for i in 0..count(wins, sel("count")) {
+                let win = at(wins, sel("objectAtIndex:"), i);
+                if win.is_null() {
+                    continue;
+                }
+                let cv = send0(win, sel("contentView"));
+                if cv.is_null() {
+                    continue;
+                }
+                let cls_name = std::ffi::CStr::from_ptr(class_getName(object_getClass(cv))).to_string_lossy();
+                if cls_name == "WinitView" {
+                    views.push(cv);
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    for cv in views {
+        apply_appearance(cv, dark);
+    }
 }

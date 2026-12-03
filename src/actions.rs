@@ -5,7 +5,9 @@ use egui::{Key, Modifiers};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Action {
-    // tabs
+    // windows & tabs
+    NewWindow,
+    CloseWindow,
     NewTab,
     ReopenTab,
     CloseTab,
@@ -89,7 +91,9 @@ const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers { alt: false, ctrl: false, shift: true, mac_cmd: false, command: false };
 
 impl Action {
-    pub const ALL: [Action; 66] = [
+    pub const ALL: [Action; 68] = [
+        Action::NewWindow,
+        Action::CloseWindow,
         Action::NewTab,
         Action::ReopenTab,
         Action::CloseTab,
@@ -161,6 +165,8 @@ impl Action {
     pub fn label(self) -> &'static str {
         use Action::*;
         match self {
+            NewWindow => "New Window",
+            CloseWindow => "Close Window",
             NewTab => "New Tab",
             ReopenTab => "Reopen Closed Tab",
             CloseTab => "Close Tab",
@@ -234,6 +240,7 @@ impl Action {
     pub fn keys(self) -> &'static [(Modifiers, Key)] {
         use Action::*;
         match self {
+            NewWindow => &[(CMD, Key::N)],
             NewTab => &[(CMD, Key::T)],
             ReopenTab => &[(CMD_SHIFT, Key::T)],
             CloseTab => &[(CMD, Key::W)],
@@ -292,7 +299,7 @@ impl Action {
             AddToFavorites => &[(CMD_CTRL, Key::T)],
             SaveWorkspace => &[(CMD_ALT, Key::W)],
             Settings => &[(CMD, Key::Comma)],
-            PinTab | MakeSymlink | AutoSizes | KeepFoldersFirst | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar => &[],
+            CloseWindow | PinTab | MakeSymlink | AutoSizes | KeepFoldersFirst | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar => &[],
         }
     }
 

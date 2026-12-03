@@ -17,6 +17,7 @@ mod sidebar;
 mod sshconfig;
 mod smb;
 mod sync;
+mod theme;
 mod ui;
 mod vfs;
 mod webdav;
@@ -57,6 +58,26 @@ fn main() -> eframe::Result {
         .with_titlebar_shown(false)
         .with_title_shown(false)
         .with_transparent(true);
+    if screenshot.is_none() {
+        let s = settings::Settings::load();
+        if s.reopen_last_tabs {
+            if let Some(sess) = settings::load_session() {
+                if let Some(w) = sess.window_list().first() {
+                    if let Some(sz) = w.size {
+                        if sz[0] >= 820.0 && sz[1] >= 480.0 {
+                            viewport = viewport.with_inner_size(sz);
+                        }
+                    }
+                    if let Some(pos) = w.pos {
+                        viewport = viewport.with_position(pos);
+                    }
+                    if w.maximized {
+                        viewport = viewport.with_maximized(true);
+                    }
+                }
+            }
+        }
+    }
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -80,7 +101,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "FlyExplorer",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot)))),
+        Box::new(move |cc| Ok(Box::new(app::AppHost::new(cc, screenshot)))),
     )
 }
 
