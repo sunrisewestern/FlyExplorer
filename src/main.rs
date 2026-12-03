@@ -1,0 +1,120 @@
+//! FlyExplorer: a simple two-pane file browser for this Mac and FTP, SFTP, WebDAV and SMB servers.
+
+mod actions;
+mod app;
+mod dialogs;
+mod favorites;
+mod ftp;
+mod jobs;
+mod mac;
+mod rename;
+mod settings;
+mod sftp;
+mod smb;
+mod sync;
+mod ui;
+mod vfs;
+mod webdav;
+
+use std::path::PathBuf;
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    let screenshot = args
+        .iter()
+        .position(|a| a == "--screenshot")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+
+    // `--probe <protocol> <host> <port> <user> <password> [path]`: connect, list, try a
+    // round trip (new folder, upload, download, rename, delete) and print the result.
+    if let Some(i) = args.iter().position(|a| a == "--probe") {
+        std::process::exit(probe(&args[i + 1..]));
+    }
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("FlyExplorer")
+        .with_inner_size([1240.0, 760.0])
+        .with_min_inner_size([820.0, 480.0]);
+    if screenshot.is_some() {
+        // don't take focus from whatever the person is doing
+        viewport = viewport.with_active(false);
+        #[cfg(target_os = "windows")]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(target_os = "macos")]
+    if screenshot.is_some() {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_activate_ignoring_other_apps(false);
+        }));
+    }
+    eframe::run_native(
+        "FlyExplorer",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot)))),
+    )
+}
+
+fn probe(a: &[String]) -> i32 {
+    use favorites::{Favorite, Protocol};
+    let get = |i: usize| a.get(i).cloned().unwrap_or_default();
+    let protocol = match get(0).as_str() {
+        "ftp" => Protocol::Ftp,
+        "ftps" => Protocol::FtpTls,
+        "sftp" => Protocol::Sftp,
+        "webdav" => Protocol::Webdav,
+        "webdavs" => Protocol::Webdavs,
+        "smb" => Protocol::Smb,
+        other => {
+            eprintln!("unknown protocol {other:?}");
+            return 2;
+        }
+    };
+    let mut f = Favorite::new();
+    f.protocol = protocol;
+    f.host = get(1);
+    f.port = get(2).parse().unwrap_or(protocol.default_port());
+    f.username = get(3);
+    f.password = get(4);
+    f.path = get(5);
+    let (mut v, start) = match app::open_connection(&f) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("CONNECT FAIL: {e}");
+            return 1;
+        }
+    };
+    println!("connected as {} ({}), start {start}", v.label(), v.kind());
+    let step = |name: &str, r: vfs::Res<()>| -> bool {
+        match r {
+            Ok(()) => { println!("  {name}: ok"); true }
+            Err(e) => { println!("  {name}: FAIL {e}"); false }
+        }
+    };
+    match v.list(&start) {
+        Ok(list) => println!("  list: ok, {} items {:?}", list.len(), list.iter().take(5).map(|e| (&e.name, e.is_dir, e.size)).collect::<Vec<_>>()),
+        Err(e) => { println!("  list: FAIL {e}"); return 1; }
+    }
+    let dir = vfs::join(&start, "flyexplorer-probe");
+    let tmp = std::env::temp_dir().join("flyexplorer-probe-up.txt");
+    let back = std::env::temp_dir().join("flyexplorer-probe-down.txt");
+    let _ = std::fs::write(&tmp, b"hello from FlyExplorer\n");
+    let mut ok = step("mkdir", v.mkdir(&dir));
+    let file = vfs::join(&dir, "a.txt");
+    ok &= step("upload", v.upload(&tmp, &file, &mut |_| {}));
+    ok &= step("download", v.download(&file, &back, &mut |_| {}));
+    let same = std::fs::read(&back).ok() == std::fs::read(&tmp).ok();
+    println!("  content matches: {same}");
+    let renamed = vfs::join(&dir, "b.txt");
+    ok &= step("rename", v.rename(&file, &renamed));
+    ok &= step("list after rename", v.list(&dir).map(|l| println!("    {:?}", l.iter().map(|e| &e.name).collect::<Vec<_>>())));
+    ok &= step("delete file", v.remove_file(&renamed));
+    ok &= step("delete folder", v.remove_dir(&dir));
+    v.disconnect();
+    if ok && same { 0 } else { 1 }
+}

@@ -1,0 +1,1115 @@
+//! Dialog windows: Connect to Server, New Folder/File, Rename, Delete, name clashes, Go to
+//! Folder, Quick Open, Find, Get Info, Sync, Multi-Rename, Quick Select, Settings, workspaces.
+
+use crate::app::{resolve_path, App, Dialog, QoTarget};
+use crate::favorites::{self, Protocol, ENCODINGS};
+use crate::jobs::{lock, Msg, Op};
+use crate::rename::{Case, NumPos};
+use crate::settings::{Policy, Workspace};
+use crate::sync::What;
+use crate::ui::{display_path, human_date, human_size, ACCENT, TEXT, TEXT_DIM};
+use crate::vfs;
+use egui::{Align2, Color32, Key, Vec2};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+const RED: Color32 = Color32::from_rgb(0xC6, 0x28, 0x28);
+
+fn window(title: &str) -> egui::Window<'static> {
+    egui::Window::new(title.to_string())
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+}
+
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.to_string()).color(Color32::WHITE)).fill(ACCENT)
+}
+
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).size(11.0).color(TEXT_DIM)).wrap());
+}
+
+fn valid_name(n: &str) -> bool {
+    !n.is_empty() && !n.contains('/') && n != "." && n != ".."
+}
+
+pub fn show(app: &mut App, ctx: &egui::Context) {
+    let Some(mut dialog) = app.dialog.take() else { return };
+    let mut keep = true;
+    let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let a = app.active;
+
+    match &mut dialog {
+        Dialog::Connect { fav, save, editing, pane, busy, error, target } => {
+            let mut go = false;
+            let mut save_only = false;
+            let title = if editing.is_some() { "Edit Favorite" } else { "Connect to Server" };
+            let groups: Vec<String> = {
+                let mut g: Vec<String> = app.favorites.iter().map(|f| f.group.clone()).filter(|g| !g.is_empty()).collect();
+                g.sort();
+                g.dedup();
+                g
+            };
+            window(title).min_width(460.0).show(ctx, |ui| {
+                egui::Grid::new("connect").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Protocol");
+                    let before = fav.protocol;
+                    egui::ComboBox::from_id_salt("proto").selected_text(fav.protocol.title()).width(280.0).show_ui(ui, |ui| {
+                        for pr in Protocol::ALL {
+                            ui.selectable_value(&mut fav.protocol, pr, pr.title());
+                        }
+                    });
+                    // the port follows the protocol unless it was changed by hand
+                    if before != fav.protocol && (fav.port == before.default_port() || fav.port == 0) {
+                        fav.port = fav.protocol.default_port();
+                    }
+                    ui.end_row();
+
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut fav.name).hint_text("optional").desired_width(280.0));
+                    ui.end_row();
+
+                    ui.label("Server");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut fav.host).hint_text("example.com").desired_width(188.0));
+                        ui.label("Port");
+                        let mut port = if fav.port == 0 { String::new() } else { fav.port.to_string() };
+                        if ui.add(egui::TextEdit::singleline(&mut port).desired_width(48.0)).changed() {
+                            fav.port = port.trim().parse().unwrap_or(0);
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Username");
+                    let hint = if fav.protocol.uses_ftp_mode() { "anonymous" } else { "" };
+                    ui.add(egui::TextEdit::singleline(&mut fav.username).hint_text(hint).desired_width(280.0));
+                    ui.end_row();
+
+                    ui.label("Password");
+                    ui.add(egui::TextEdit::singleline(&mut fav.password).password(true).desired_width(280.0));
+                    ui.end_row();
+
+                    let (label, hint) = if fav.protocol == Protocol::Smb { ("Share", "optional, e.g. Public") } else { ("Remote Path", "optional, e.g. /var/www") };
+                    ui.label(label);
+                    ui.add(egui::TextEdit::singleline(&mut fav.path).hint_text(hint).desired_width(280.0));
+                    ui.end_row();
+
+                    if fav.protocol.uses_key_file() {
+                        ui.label("Key File");
+                        ui.add(egui::TextEdit::singleline(&mut fav.key_path).hint_text("optional, e.g. ~/.ssh/id_ed25519").desired_width(280.0));
+                        ui.end_row();
+                    }
+                    if fav.protocol.uses_ftp_mode() {
+                        ui.label("Mode");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut fav.ftp_passive, true, "Passive");
+                            ui.radio_value(&mut fav.ftp_passive, false, "Active");
+                        });
+                        ui.end_row();
+                    }
+                    if fav.protocol.uses_encoding() {
+                        ui.label("Encoding");
+                        egui::ComboBox::from_id_salt("enc").selected_text(favorites::encoding_title(&fav.encoding)).width(280.0).show_ui(ui, |ui| {
+                            for (label, title) in ENCODINGS {
+                                ui.selectable_value(&mut fav.encoding, label.to_string(), title);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if *save || editing.is_some() {
+                        ui.label("Group");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut fav.group).hint_text("none").desired_width(188.0));
+                            if !groups.is_empty() {
+                                egui::ComboBox::from_id_salt("groups").selected_text("Pick").width(80.0).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut fav.group, String::new(), "No Group");
+                                    for g in &groups {
+                                        ui.selectable_value(&mut fav.group, g.clone(), g.as_str());
+                                    }
+                                });
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Shortcut");
+                        let text = if fav.shortcut == 0 { "None".to_string() } else { format!("⌃⌘{}", fav.shortcut) };
+                        egui::ComboBox::from_id_salt("shortcut").selected_text(text).width(120.0).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut fav.shortcut, 0, "None");
+                            for n in 1..=9u8 {
+                                let used = app.favorites.iter().find(|f| f.shortcut == n && Some(f.id) != *editing).map(|f| format!("  (now {})", f.display_name())).unwrap_or_default();
+                                ui.selectable_value(&mut fav.shortcut, n, format!("⌃⌘{n}{used}"));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+                let tip = match fav.protocol {
+                    Protocol::Sftp if fav.password.is_empty() && fav.key_path.trim().is_empty() => Some("With no password or key file, the keys in your SSH agent are tried."),
+                    Protocol::Smb if fav.path.trim().is_empty() => Some("Leave Share empty to see all the server's shares."),
+                    Protocol::Ftp | Protocol::FtpTls if fav.username.trim().is_empty() => Some("No user name signs in as anonymous."),
+                    _ => None,
+                };
+                if let Some(t) = tip {
+                    note(ui, t);
+                }
+                ui.add_space(4.0);
+                if editing.is_none() {
+                    ui.checkbox(save, "Add to Favorites (password kept in the Keychain)");
+                }
+                if let Some(e) = error {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(RED)).wrap());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if *busy {
+                        ui.spinner();
+                        ui.label("Connecting…");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!*busy, primary("Connect")).clicked() {
+                            go = true;
+                        }
+                        if editing.is_some() && ui.add_enabled(!*busy, egui::Button::new("Save")).clicked() {
+                            save_only = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            });
+            if enter && !*busy {
+                go = true;
+            }
+            if esc {
+                keep = false;
+            }
+            if (go || save_only) && keep {
+                if fav.port == 0 {
+                    fav.port = fav.protocol.default_port();
+                }
+                fav.group = fav.group.trim().to_string();
+                if *save || editing.is_some() {
+                    let mut f = fav.clone();
+                    // a shortcut belongs to one favorite
+                    if f.shortcut > 0 {
+                        for other in app.favorites.iter_mut().filter(|x| Some(x.id) != *editing && x.shortcut == f.shortcut) {
+                            other.shortcut = 0;
+                        }
+                    }
+                    match *editing {
+                        Some(id) => {
+                            f.id = id;
+                            if let Some(old) = app.favorites.iter_mut().find(|x| x.id == id) {
+                                favorites::forget_password(old);
+                                *old = f.clone();
+                            }
+                        }
+                        None => {
+                            f.id = app.favorites.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+                            app.favorites.push(f.clone());
+                            *editing = Some(f.id);
+                            *save = false;
+                        }
+                    }
+                    favorites::save(&app.favorites);
+                    favorites::save_password(&f);
+                }
+                if save_only {
+                    keep = false;
+                } else {
+                    *busy = true;
+                    *error = None;
+                    let (pn, f) = (*pane, fav.clone());
+                    *target = Some(app.panes[pn].uid);
+                    app.dialog = Some(dialog);
+                    app.connect(pn, f);
+                    return;
+                }
+            }
+        }
+        Dialog::NewFolder { .. } | Dialog::NewFile { .. } => {
+            let folder = matches!(dialog, Dialog::NewFolder { .. });
+            let name = match &mut dialog {
+                Dialog::NewFolder { name } | Dialog::NewFile { name } => name,
+                _ => unreachable!(),
+            };
+            let mut ok = false;
+            let where_ = display_path(&app.panes[a].path);
+            let taken = app.panes[a].entries.iter().any(|e| e.name == name.trim());
+            window(if folder { "New Folder" } else { "New File" }).show(ctx, |ui| {
+                ui.label(format!("Create a {} in {where_}", if folder { "folder" } else { "file" }));
+                ui.add(egui::TextEdit::singleline(name).desired_width(300.0)).request_focus();
+                if taken {
+                    ui.label(egui::RichText::new("That name is taken.").size(11.0).color(RED));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.add_enabled(!taken, primary("Create")).clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if enter && !taken {
+                ok = true;
+            }
+            if esc {
+                keep = false;
+            }
+            if ok && keep {
+                let n = name.trim().to_string();
+                if valid_name(&n) {
+                    if folder {
+                        app.new_folder(a, n);
+                    } else {
+                        app.new_file(a, n);
+                    }
+                }
+                keep = false;
+            }
+        }
+        Dialog::Rename { old, name } => {
+            let mut ok = false;
+            window("Rename").show(ctx, |ui| {
+                ui.label(format!("New name for “{old}”"));
+                ui.add(egui::TextEdit::singleline(name).desired_width(300.0)).request_focus();
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.add(primary("Rename")).clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if enter {
+                ok = true;
+            }
+            if esc {
+                keep = false;
+            }
+            if ok && keep {
+                let n = name.trim().to_string();
+                if valid_name(&n) && n != *old {
+                    app.rename_batch(a, vec![(old.clone(), n)], &format!("Rename of “{old}”"));
+                }
+                keep = false;
+            }
+        }
+        Dialog::ConfirmDelete { items } => {
+            let mut ok = false;
+            window("Delete Immediately").show(ctx, |ui| {
+                let what = if items.len() == 1 { format!("“{}”", items[0].name) } else { format!("these {} items", items.len()) };
+                ui.label(format!("Delete {what} for good? This can't be undone."));
+                if items.iter().any(|i| i.is_dir) {
+                    note(ui, "Folders are deleted with everything inside them.");
+                }
+                if app.panes[a].is_remote() && !app.panes[a].local_like() {
+                    note(ui, "Servers have no Trash.");
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    let del = egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(0xD0, 0x3A, 0x2F));
+                    if ui.add(del).clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if esc {
+                keep = false;
+            }
+            if ok && keep {
+                let items = std::mem::take(items);
+                app.delete_now(a, items);
+                keep = false;
+            }
+        }
+        Dialog::ConfirmEmptyTrash => {
+            let mut ok = false;
+            window("Empty Trash").show(ctx, |ui| {
+                ui.label("Erase the items in the Trash for good? This can't be undone.");
+                note(ui, "Finder empties it; macOS may ask once whether FlyExplorer may control Finder.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    let b = egui::Button::new(egui::RichText::new("Empty Trash").color(Color32::WHITE)).fill(Color32::from_rgb(0xD0, 0x3A, 0x2F));
+                    if ui.add(b).clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if esc {
+                keep = false;
+            }
+            if ok && keep {
+                app.run_ops("Empty Trash", vec![Op::EmptyTrash], Vec::new(), None);
+                app.undo.pop(); // emptying the Trash can't be undone
+                keep = false;
+            }
+        }
+        Dialog::Conflict { kind, items, clashes } => {
+            let mut choice: Option<Option<Policy>> = None;
+            window("Items Already Exist").show(ctx, |ui| {
+                if clashes.len() == 1 {
+                    ui.label(format!("“{}” already exists in the other pane.", clashes[0]));
+                } else {
+                    ui.label(format!("{} items already exist in the other pane.", clashes.len()));
+                }
+                note(ui, "Folders with the same name are merged; the choice applies to the files inside them too. Settings (⌘,) can make a choice the default.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(None);
+                    }
+                    if ui.button("Skip").clicked() {
+                        choice = Some(Some(Policy::Skip));
+                    }
+                    if ui.button("Keep Both").on_hover_text("The copies get free names, e.g. “photo 2.jpg”").clicked() {
+                        choice = Some(Some(Policy::Rename));
+                    }
+                    if ui.button("Replace if Newer").clicked() {
+                        choice = Some(Some(Policy::Newer));
+                    }
+                    if ui.add(primary("Replace")).clicked() {
+                        choice = Some(Some(Policy::Replace));
+                    }
+                });
+            });
+            if esc {
+                choice = Some(None);
+            }
+            if let Some(c) = choice {
+                if let Some(policy) = c {
+                    let items = std::mem::take(items);
+                    app.start_transfer(*kind, a, items, policy);
+                }
+                keep = false;
+            }
+        }
+        Dialog::Message(text) => {
+            window("FlyExplorer").show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.add(egui::Label::new(text.as_str()).wrap());
+                ui.add_space(6.0);
+                if ui.button("OK").clicked() {
+                    keep = false;
+                }
+            });
+            if enter || esc {
+                keep = false;
+            }
+        }
+        Dialog::GoToFolder { text } => {
+            let mut go = false;
+            let p = &app.panes[a];
+            let place = if p.is_remote() { p.title.clone() } else { "this Mac".into() };
+            window("Go to Folder").min_width(420.0).show(ctx, |ui| {
+                ui.label(format!("Go to a folder on {place}:"));
+                ui.add(egui::TextEdit::singleline(text).hint_text("e.g. ~/Documents, /var/www or ../photos").desired_width(400.0)).request_focus();
+                note(ui, "~ is your home folder (the starting folder on a server); other paths are relative to the current folder.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.add(primary("Go")).clicked() {
+                        go = true;
+                    }
+                });
+            });
+            if enter {
+                go = true;
+            }
+            if esc {
+                keep = false;
+            }
+            if go && keep && !text.trim().is_empty() {
+                let p = &app.panes[a];
+                let target = resolve_path(text, &p.path, &p.home);
+                app.navigate(a, target, true, None);
+                keep = false;
+            }
+        }
+        Dialog::QuickOpen { query, sel } => {
+            let items = app.quick_open_items(query);
+            let mut chosen: Option<usize> = None;
+            if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+                *sel = (*sel + 1).min(items.len().saturating_sub(1));
+            }
+            if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+                *sel = sel.saturating_sub(1);
+            }
+            *sel = (*sel).min(items.len().saturating_sub(1));
+            egui::Window::new("Quick Open")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 90.0))
+                .min_width(520.0)
+                .show(ctx, |ui| {
+                    let r = ui.add(egui::TextEdit::singleline(query).hint_text("Jump to a folder, file, favorite, workspace or command…").desired_width(500.0));
+                    r.request_focus();
+                    if r.changed() {
+                        *sel = 0;
+                    }
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                        for (i, (text, kind, _)) in items.iter().enumerate() {
+                            let resp = ui.add_sized([500.0, 22.0], egui::Button::new(egui::RichText::new(text).color(TEXT)).shortcut_text(egui::RichText::new(kind).color(TEXT_DIM)).selected(i == *sel).frame(i == *sel));
+                            if i == *sel {
+                                resp.scroll_to_me(None);
+                            }
+                            if resp.clicked() {
+                                chosen = Some(i);
+                            }
+                        }
+                        if items.is_empty() {
+                            ui.label(egui::RichText::new("Nothing matches").color(TEXT_DIM));
+                        }
+                    });
+                });
+            if enter && !items.is_empty() {
+                chosen = Some(*sel);
+            }
+            if esc {
+                keep = false;
+            }
+            if let Some(i) = chosen {
+                if let Some((_, _, target)) = items.into_iter().nth(i) {
+                    app.dialog = None;
+                    app.quick_open_go(target);
+                    if app.dialog.is_some() {
+                        return;
+                    }
+                }
+                keep = false;
+            }
+            let _ = QoTarget::Entry(String::new());
+        }
+        Dialog::Find { query, subfolders, uid, root, search, running, results, cancel } => {
+            let mut start = false;
+            let mut show: Option<(String, String)> = None;
+            window("Find").min_width(560.0).show(ctx, |ui| {
+                ui.label(format!("Find by name in {}", display_path(root)));
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(query).hint_text("name, or wildcards like *.jpg; report*").desired_width(330.0));
+                    if !*running && results.is_empty() {
+                        r.request_focus();
+                    }
+                    ui.checkbox(subfolders, "Subfolders");
+                    if *running {
+                        if ui.button("Stop").clicked() {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    } else if ui.add(primary("Find")).clicked() {
+                        start = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if *running {
+                        ui.spinner();
+                        ui.label(format!("Searching… {} found", results.len()));
+                    } else if *search > 0 {
+                        let more = if results.len() >= 5000 { " (stopped at 5000)" } else { "" };
+                        ui.label(egui::RichText::new(format!("{} found{more}. Double-click one to show it.", results.len())).color(TEXT_DIM));
+                    }
+                });
+                egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show_rows(ui, 20.0, results.len(), |ui, range| {
+                    for i in range {
+                        let (dir, e) = &results[i];
+                        let rel = dir.strip_prefix(root.as_str()).unwrap_or(dir).trim_start_matches('/');
+                        let label = format!("{} {}", if e.is_dir { "📁" } else { "📄" }, e.name);
+                        let resp = ui.add_sized([540.0, 20.0], egui::Button::new(egui::RichText::new(label).color(TEXT)).shortcut_text(egui::RichText::new(if rel.is_empty() { "." } else { rel }).color(TEXT_DIM)).frame(false));
+                        if resp.double_clicked() {
+                            show = Some((dir.clone(), e.name.clone()));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if enter && !*running {
+                start = true;
+            }
+            if esc {
+                keep = false;
+            }
+            if start && !query.trim().is_empty() {
+                cancel.store(true, Ordering::Relaxed);
+                *cancel = Arc::new(AtomicBool::new(false));
+                *search = app.token();
+                *running = true;
+                results.clear();
+                let conn = app.panes.by_uid(*uid).map(|p| p.conn.clone());
+                if let Some(conn) = conn {
+                    crate::jobs::find(*search, conn, root.clone(), query.clone(), *subfolders, app.show_hidden(), cancel.clone(), app.tx.clone(), ctx.clone());
+                } else {
+                    *running = false;
+                }
+            }
+            if !keep {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if let Some((dir, name)) = show {
+                if let Some(side) = app.panes.side_of(*uid) {
+                    if let Some(i) = app.panes.sides[side].tabs.iter().position(|t| t.uid == *uid) {
+                        app.select_tab(side, i);
+                    }
+                    app.navigate(side, dir, true, Some(name));
+                }
+            }
+        }
+        Dialog::Info { uid, token: _, paths, result, mode, octal, owner, group } => {
+            let mut apply = false;
+            let mut calc: Option<String> = None;
+            window("Get Info").min_width(380.0).show(ctx, |ui| {
+                match result {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Reading…");
+                        });
+                    }
+                    Some(Err(e)) => {
+                        ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(RED)).wrap());
+                    }
+                    Some(Ok(list)) => {
+                        let pane = app.panes.by_uid(*uid);
+                        let sizes = pane.as_ref().map(|p| (p.path.clone(), p.sizes.clone(), p.sizing.clone()));
+                        if list.len() == 1 {
+                            let (path, info) = &list[0];
+                            let name = vfs::file_name(path);
+                            ui.label(egui::RichText::new(if name.is_empty() { "/".to_string() } else { name.clone() }).size(16.0).strong().color(TEXT));
+                            ui.add_space(4.0);
+                            egui::Grid::new("info").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                                let e = crate::vfs::Entry { name: name.clone(), is_dir: info.is_dir, link: info.link_target.is_some(), ..Default::default() };
+                                ui.label("Kind");
+                                ui.label(crate::ui::kind_of(&e));
+                                ui.end_row();
+                                ui.label("Size");
+                                if info.is_dir {
+                                    let known = sizes.as_ref().and_then(|(dir, s, busy)| {
+                                        (vfs::parent(path).as_deref() == Some(dir.as_str())).then(|| (s.get(&name).copied(), busy.contains(&name)))
+                                    });
+                                    match known {
+                                        Some((Some(n), _)) => {
+                                            ui.label(format!("{} ({n} bytes)", human_size(n)));
+                                        }
+                                        Some((None, true)) => {
+                                            ui.label("Calculating…");
+                                        }
+                                        Some((None, false)) => {
+                                            if ui.small_button("Calculate").clicked() {
+                                                calc = Some(name.clone());
+                                            }
+                                        }
+                                        None => {
+                                            ui.label("--");
+                                        }
+                                    }
+                                } else {
+                                    ui.label(info.size.map(|n| format!("{} ({n} bytes)", human_size(n))).unwrap_or("--".into()));
+                                }
+                                ui.end_row();
+                                ui.label("Where");
+                                ui.add(egui::Label::new(display_path(&vfs::parent(path).unwrap_or_default())).wrap());
+                                ui.end_row();
+                                if let Some(t) = &info.link_target {
+                                    ui.label("Points to");
+                                    ui.add(egui::Label::new(t.as_str()).wrap());
+                                    ui.end_row();
+                                }
+                                if info.created.is_some() {
+                                    ui.label("Created");
+                                    ui.label(human_date(info.created));
+                                    ui.end_row();
+                                }
+                                ui.label("Modified");
+                                ui.label(human_date(info.modified));
+                                ui.end_row();
+                            });
+                        } else {
+                            let files: u64 = list.iter().filter_map(|(_, i)| i.size).sum();
+                            ui.label(egui::RichText::new(format!("{} items", list.len())).size(16.0).strong().color(TEXT));
+                            ui.label(format!("Files: {}", human_size(files)));
+                            note(ui, "Changes below apply to every selected item.");
+                        }
+                        ui.separator();
+                        let first = &list[0].1;
+                        if first.mode.is_some() {
+                            ui.label(egui::RichText::new("Permissions").strong());
+                            let before = *mode;
+                            egui::Grid::new("perm").num_columns(4).spacing([14.0, 4.0]).show(ui, |ui| {
+                                ui.label("");
+                                ui.label("Read");
+                                ui.label("Write");
+                                ui.label("Execute");
+                                ui.end_row();
+                                for (who, shift) in [("Owner", 6), ("Group", 3), ("Everyone", 0)] {
+                                    ui.label(who);
+                                    for bit in [4u32, 2, 1] {
+                                        let mut on = *mode & (bit << shift) != 0;
+                                        if ui.add_enabled(first.can_chmod, egui::Checkbox::without_text(&mut on)).changed() {
+                                            if on {
+                                                *mode |= bit << shift;
+                                            } else {
+                                                *mode &= !(bit << shift);
+                                            }
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                            if *mode != before {
+                                *octal = format!("{:03o}", *mode & 0o777);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Numeric");
+                                let r = ui.add_enabled(first.can_chmod, egui::TextEdit::singleline(octal).desired_width(50.0));
+                                if r.changed() {
+                                    if let Ok(m) = u32::from_str_radix(octal.trim(), 8) {
+                                        if m <= 0o7777 {
+                                            *mode = (*mode & !0o7777) | m;
+                                        }
+                                    }
+                                }
+                                ui.label(egui::RichText::new(vfs::mode_string(*mode)).monospace().color(TEXT_DIM));
+                            });
+                            if first.can_chown {
+                                ui.horizontal(|ui| {
+                                    ui.label("Owner");
+                                    ui.add(egui::TextEdit::singleline(owner).desired_width(90.0));
+                                    ui.label("Group");
+                                    ui.add(egui::TextEdit::singleline(group).desired_width(90.0));
+                                });
+                                if app.panes.by_uid(*uid).map(|p| p.protocol == Some(Protocol::Sftp)).unwrap_or(false) {
+                                    note(ui, "Over SFTP, owner and group are numbers (user and group IDs).");
+                                }
+                            } else if first.uid.is_some() {
+                                note(ui, &format!("Owner {} · group {}", first.uid.unwrap_or(0), first.gid.unwrap_or(0)));
+                            }
+                        } else {
+                            note(ui, "This place doesn't report permissions.");
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        keep = false;
+                    }
+                    let can = matches!(result, Some(Ok(l)) if l.first().map(|(_, i)| i.can_chmod || i.can_chown).unwrap_or(false));
+                    if can && ui.add(primary("Apply")).clicked() {
+                        apply = true;
+                    }
+                });
+            });
+            if esc {
+                keep = false;
+            }
+            if let Some(name) = calc {
+                app.calc_sizes(*uid, Some(vec![name]));
+            }
+            if apply {
+                if let (Some(Ok(list)), Some(conn)) = (result.as_ref(), app.panes.by_uid(*uid).map(|p| p.conn.clone())) {
+                    let mut ops = Vec::new();
+                    let mut undo = Vec::new();
+                    for (path, info) in list {
+                        if info.can_chmod {
+                            if let Some(old) = info.mode {
+                                let new = (old & !0o7777) | (*mode & 0o7777);
+                                if new != old {
+                                    ops.push(Op::SetMode { conn: conn.clone(), path: path.clone(), mode: new & 0o7777 });
+                                    undo.push(Op::SetMode { conn: conn.clone(), path: path.clone(), mode: old & 0o7777 });
+                                }
+                            }
+                        }
+                        if info.can_chown {
+                            let cur_o = info.owner.clone().or(info.uid.map(|u| u.to_string())).unwrap_or_default();
+                            let cur_g = info.group.clone().or(info.gid.map(|g| g.to_string())).unwrap_or_default();
+                            let (o, g) = (owner.trim().to_string(), group.trim().to_string());
+                            if (!o.is_empty() && o != cur_o) || (!g.is_empty() && g != cur_g) {
+                                let new_o = if o != cur_o { o.clone() } else { String::new() };
+                                let new_g = if g != cur_g { g.clone() } else { String::new() };
+                                ops.push(Op::SetOwner { conn: conn.clone(), path: path.clone(), owner: new_o, group: new_g });
+                                let old_o = info.uid.map(|u| u.to_string()).unwrap_or_default();
+                                let old_g = info.gid.map(|g| g.to_string()).unwrap_or_default();
+                                undo.push(Op::SetOwner { conn: conn.clone(), path: path.clone(), owner: old_o, group: old_g });
+                            }
+                        }
+                    }
+                    let n = paths.len();
+                    if !ops.is_empty() {
+                        app.run_ops(&format!("Permissions of {}", if n == 1 { format!("“{}”", vfs::file_name(&paths[0])) } else { format!("{n} items") }), ops, undo, None);
+                    }
+                }
+                keep = false;
+            }
+        }
+        Dialog::Sync { opts, src, token, comparing, plan, cancel } => {
+            let (s, d) = (*src, 1 - *src);
+            let short = |p: &str| {
+                let p = display_path(p);
+                let n = p.chars().count();
+                if n > 64 { format!("…{}", p.chars().skip(n - 63).collect::<String>()) } else { p }
+            };
+            let from = format!("{} · {}", app.panes[s].tab_name(), short(&app.panes[s].path));
+            let to = format!("{} · {}", app.panes[d].tab_name(), short(&app.panes[d].path));
+            let mut compare = false;
+            let mut run = false;
+            let before = format!("{opts:?}");
+            window("Sync").min_width(560.0).show(ctx, |ui| {
+                egui::Grid::new("sync-where").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label("From");
+                    ui.label(egui::RichText::new(&from).color(TEXT));
+                    ui.end_row();
+                    ui.label("To");
+                    ui.label(egui::RichText::new(&to).color(TEXT));
+                    ui.end_row();
+                });
+                note(ui, "The destination is made to match the source. Nothing changes until you press Sync.");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut opts.subfolders, "Subfolders");
+                    ui.checkbox(&mut opts.hidden, "Hidden files");
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut opts.add, "Add new items");
+                    ui.checkbox(&mut opts.update, "Update changed items");
+                    let c = if opts.delete { RED } else { TEXT };
+                    ui.checkbox(&mut opts.delete, egui::RichText::new("Delete items missing from the source").color(c));
+                });
+                ui.checkbox(&mut opts.compare_size, "Also update files whose size differs");
+                egui::Grid::new("sync-filters").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Only files named");
+                    ui.add(egui::TextEdit::singleline(&mut opts.include).hint_text("all files, or e.g. *.html; *.css").desired_width(300.0));
+                    ui.end_row();
+                    ui.label("Leave out");
+                    ui.add(egui::TextEdit::singleline(&mut opts.exclude).hint_text("e.g. .DS_Store; *.tmp; node_modules").desired_width(300.0));
+                    ui.end_row();
+                    ui.label("Time offset");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut opts.offset_hours).speed(0.25).range(-24.0..=24.0).suffix(" h"));
+                        ui.label(egui::RichText::new("the destination's clock is ahead by (minus: behind)").size(11.0).color(TEXT_DIM));
+                    });
+                    ui.end_row();
+                });
+                ui.separator();
+                match plan {
+                    _ if *comparing => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Comparing…");
+                            if ui.button("Stop").clicked() {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                    None => note(ui, "Press Compare to see what would change."),
+                    Some(Err(e)) => {
+                        ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(RED)).wrap());
+                    }
+                    Some(Ok(actions)) => {
+                        let count = |w: What| actions.iter().filter(|x| x.what == w).count();
+                        let bytes: u64 = actions.iter().map(|x| x.size).sum();
+                        if actions.is_empty() {
+                            ui.label("Already in sync: nothing to do.");
+                        } else {
+                            ui.label(format!(
+                                "{} to add, {} to update, {} to delete, {} new folders · {} to copy",
+                                count(What::Add),
+                                count(What::Update),
+                                count(What::Delete),
+                                count(What::MkDir),
+                                human_size(bytes)
+                            ));
+                            egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show_rows(ui, 18.0, actions.len(), |ui, range| {
+                                for x in &actions[range] {
+                                    let (sym, c) = match x.what {
+                                        What::Add => ("+ add", Color32::from_rgb(0x2F, 0x9E, 0x5B)),
+                                        What::Update => ("↻ update", ACCENT),
+                                        What::Delete => ("− delete", RED),
+                                        What::MkDir => ("+ folder", Color32::from_rgb(0x2F, 0x9E, 0x5B)),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([70.0, 18.0], egui::Label::new(egui::RichText::new(sym).size(11.5).color(c)));
+                                        ui.label(egui::RichText::new(&x.rel).size(12.0).color(TEXT));
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.add_enabled(!*comparing, egui::Button::new("Compare")).clicked() {
+                        compare = true;
+                    }
+                    let n = match plan {
+                        Some(Ok(p)) => p.len(),
+                        _ => 0,
+                    };
+                    if ui.add_enabled(n > 0 && !*comparing, primary(&if n > 0 { format!("Sync {n} items") } else { "Sync".to_string() })).clicked() {
+                        run = true;
+                    }
+                });
+            });
+            if format!("{opts:?}") != before {
+                *plan = None;
+            }
+            if esc {
+                keep = false;
+            }
+            if !keep {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if compare {
+                cancel.store(true, Ordering::Relaxed);
+                *cancel = Arc::new(AtomicBool::new(false));
+                *token = app.token();
+                *comparing = true;
+                *plan = None;
+                let (sc, dc) = (app.panes[s].conn.clone(), app.panes[d].conn.clone());
+                let (sd, dd) = (app.panes[s].path.clone(), app.panes[d].path.clone());
+                let (o, c, t, tx, ctx2) = (opts.clone(), cancel.clone(), *token, app.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let result = crate::sync::compare(&sc, &sd, &dc, &dd, &o, &c);
+                    let _ = tx.send(Msg::SyncPlan { token: t, result });
+                    ctx2.request_repaint();
+                });
+            }
+            if run {
+                if let Some(Ok(actions)) = plan.take() {
+                    app.start_sync(s, actions);
+                }
+                keep = false;
+            }
+        }
+        Dialog::MultiRename { rules, items, others } => {
+            let mut go = false;
+            let rows = crate::rename::preview(rules, items, others);
+            let bad = rows.iter().filter(|r| r.problem.is_some()).count();
+            let changed = rows.iter().filter(|r| r.old != r.new).count();
+            window("Multi-Rename").min_width(600.0).show(ctx, |ui| {
+                ui.label(format!("Rename {} items", items.len()));
+                ui.add_space(2.0);
+                egui::Grid::new("mr").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.checkbox(&mut rules.replace_on, "Replace");
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(rules.replace_on, egui::TextEdit::singleline(&mut rules.find).hint_text("find").desired_width(150.0));
+                        ui.label("with");
+                        ui.add_enabled(rules.replace_on, egui::TextEdit::singleline(&mut rules.with).hint_text("nothing").desired_width(150.0));
+                        ui.add_enabled(rules.replace_on, egui::Checkbox::new(&mut rules.match_case, "Match case"));
+                    });
+                    ui.end_row();
+                    ui.label("Case");
+                    ui.horizontal(|ui| {
+                        for (c, t) in [(Case::Keep, "Keep"), (Case::Lower, "lower"), (Case::Upper, "UPPER"), (Case::Title, "Title Case")] {
+                            ui.radio_value(&mut rules.case, c, t);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Add");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut rules.prefix).hint_text("before").desired_width(120.0));
+                        ui.label("name");
+                        ui.add(egui::TextEdit::singleline(&mut rules.suffix).hint_text("after").desired_width(120.0));
+                    });
+                    ui.end_row();
+                    ui.checkbox(&mut rules.number_on, "Number");
+                    ui.add_enabled_ui(rules.number_on, |ui| {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("numpos")
+                                .selected_text(match rules.number_pos {
+                                    NumPos::Before => "before name",
+                                    NumPos::After => "after name",
+                                    NumPos::Replace => "instead of name",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut rules.number_pos, NumPos::Before, "before name");
+                                    ui.selectable_value(&mut rules.number_pos, NumPos::After, "after name");
+                                    ui.selectable_value(&mut rules.number_pos, NumPos::Replace, "instead of name");
+                                });
+                            if rules.number_pos == NumPos::Replace {
+                                ui.add(egui::TextEdit::singleline(&mut rules.number_text).hint_text("text, e.g. Photo ").desired_width(100.0));
+                            } else {
+                                ui.label("separator");
+                                ui.add(egui::TextEdit::singleline(&mut rules.number_sep).desired_width(30.0));
+                            }
+                            ui.label("from");
+                            ui.add(egui::DragValue::new(&mut rules.number_start));
+                            ui.label("step");
+                            ui.add(egui::DragValue::new(&mut rules.number_step));
+                            ui.label("digits");
+                            ui.add(egui::DragValue::new(&mut rules.number_digits).range(1..=8));
+                        });
+                    });
+                    ui.end_row();
+                    ui.checkbox(&mut rules.ext_on, "Extension");
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(rules.ext_on, egui::TextEdit::singleline(&mut rules.ext).hint_text("new extension, or empty to remove").desired_width(200.0));
+                        ui.checkbox(&mut rules.include_ext, "Replace and case also change the extension");
+                    });
+                    ui.end_row();
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::Grid::new("mr-preview").num_columns(3).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                        ui.label(egui::RichText::new("Now").strong());
+                        ui.label(egui::RichText::new("New name").strong());
+                        ui.label("");
+                        ui.end_row();
+                        for r in &rows {
+                            ui.label(&r.old);
+                            ui.label(egui::RichText::new(&r.new).color(if r.problem.is_some() { RED } else if r.new != r.old { ACCENT } else { TEXT_DIM }));
+                            ui.label(egui::RichText::new(r.problem.clone().unwrap_or_default()).size(11.0).color(RED));
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.add_enabled(bad == 0 && changed > 0, primary(&format!("Rename {changed} items"))).clicked() {
+                        go = true;
+                    }
+                    if bad > 0 {
+                        ui.label(egui::RichText::new(format!("{bad} names need fixing")).color(RED));
+                    }
+                });
+            });
+            if esc {
+                keep = false;
+            }
+            if go {
+                let steps = crate::rename::steps(&rows);
+                app.rename_batch(a, steps, &format!("Multi-Rename of {changed} items"));
+                keep = false;
+            }
+        }
+        Dialog::QuickSelect { pattern } => {
+            let mut act: Option<bool> = None;
+            window("Quick Select").min_width(360.0).show(ctx, |ui| {
+                ui.label("Select the items whose names match:");
+                ui.add(egui::TextEdit::singleline(pattern).hint_text("e.g. *.jpg; *.png or report").desired_width(340.0)).request_focus();
+                note(ui, "* matches anything, ? one character; separate patterns with ;");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.button("Deselect").clicked() {
+                        act = Some(false);
+                    }
+                    if ui.add(primary("Select")).clicked() {
+                        act = Some(true);
+                    }
+                });
+            });
+            if enter {
+                act = Some(true);
+            }
+            if esc {
+                keep = false;
+            }
+            if let Some(sel) = act {
+                let p = pattern.clone();
+                app.quick_select(&p, sel);
+                keep = false;
+            }
+        }
+        Dialog::Settings => {
+            let before = format!("{:?}", app.settings);
+            window("Settings").min_width(420.0).show(ctx, |ui| {
+                ui.label(egui::RichText::new("Transfers").strong());
+                egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("When a name exists");
+                    egui::ComboBox::from_id_salt("policy").selected_text(app.settings.policy.title()).width(200.0).show_ui(ui, |ui| {
+                        for p in Policy::ALL {
+                            ui.selectable_value(&mut app.settings.policy, p, p.title());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Failed transfers");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut app.settings.retry, "Retry");
+                        ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retries).range(1..=20).suffix(" times"));
+                        ui.label("after");
+                        ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retry_delay_secs).range(0..=600).suffix(" s"));
+                    });
+                    ui.end_row();
+                });
+                note(ui, "Before retrying, a dropped FTP or SFTP connection is opened again.");
+                ui.separator();
+                ui.label(egui::RichText::new("Browsing").strong());
+                ui.checkbox(&mut app.settings.show_hidden, "Show hidden files");
+                ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
+                ui.add_space(6.0);
+                if ui.add(primary("Done")).clicked() {
+                    keep = false;
+                }
+            });
+            if format!("{:?}", app.settings) != before {
+                app.settings_changed();
+            }
+            if esc || enter {
+                keep = false;
+            }
+        }
+        Dialog::SaveWorkspace { name } => {
+            let mut ok = false;
+            window("Save Workspace").min_width(360.0).show(ctx, |ui| {
+                ui.label("Save both panes and their tabs as:");
+                ui.add(egui::TextEdit::singleline(name).desired_width(320.0)).request_focus();
+                let exists = app.workspaces.iter().any(|w| w.name == name.trim());
+                if exists {
+                    note(ui, "A workspace with this name is replaced.");
+                }
+                note(ui, "Server tabs reconnect with the password kept in the Keychain.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.add(primary("Save")).clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if enter {
+                ok = true;
+            }
+            if esc {
+                keep = false;
+            }
+            if ok && keep && !name.trim().is_empty() {
+                let ws: Workspace = app.current_workspace(name.trim().to_string());
+                if let Some(w) = app.workspaces.iter_mut().find(|w| w.name == ws.name) {
+                    *w = ws;
+                } else {
+                    app.workspaces.push(ws);
+                }
+                crate::settings::save_workspaces(&app.workspaces);
+                keep = false;
+            }
+        }
+    }
+    let _ = lock;
+    if keep && app.dialog.is_none() {
+        app.dialog = Some(dialog);
+    }
+}
