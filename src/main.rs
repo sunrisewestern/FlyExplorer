@@ -4,6 +4,7 @@ mod actions;
 mod app;
 mod dialogs;
 mod favorites;
+mod file_icons;
 mod ftp;
 mod jobs;
 mod mac;
@@ -21,6 +22,17 @@ mod vfs;
 mod webdav;
 
 use std::path::PathBuf;
+
+fn app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/AppIcon-256.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
@@ -43,7 +55,11 @@ fn main() -> eframe::Result {
         // Finder's look: the toolbar sits in the title bar, beside the window buttons
         .with_fullsize_content_view(true)
         .with_titlebar_shown(false)
-        .with_title_shown(false);
+        .with_title_shown(false)
+        .with_transparent(true);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     if screenshot.is_some() {
         // don't take focus from whatever the person is doing
         viewport = viewport.with_active(false);

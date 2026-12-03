@@ -646,3 +646,136 @@ pub fn watch_navigation(ctx: egui::Context) {
 pub fn take_nav() -> (u32, u32) {
     (NAV_BACK.swap(0, std::sync::atomic::Ordering::SeqCst), NAV_FORWARD.swap(0, std::sync::atomic::Ordering::SeqCst))
 }
+
+// ------------------------------------------------------------------ Liquid Glass backdrop
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+static GLASS_VIEW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether macOS Reduce Transparency is turned on in Accessibility settings.
+pub fn reduce_transparency() -> bool {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let get_bool: unsafe extern "C" fn(Id, Sel) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+        let ws = send0(class("NSWorkspace"), sel("sharedWorkspace"));
+        let res = !ws.is_null() && get_bool(ws, sel("accessibilityDisplayShouldReduceTransparency")) != 0;
+        objc_autoreleasePoolPop(pool);
+        res
+    }
+}
+
+unsafe fn set_layers_opaque(view: Id, opaque: i8) {
+    unsafe {
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let set_bool: unsafe extern "C" fn(Id, Sel, i8) = std::mem::transmute(objc_msgSend as *const ());
+        let count: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const ());
+        let at: unsafe extern "C" fn(Id, Sel, usize) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        if view.is_null() {
+            return;
+        }
+        let layer = send0(view, sel("layer"));
+        if !layer.is_null() {
+            set_bool(layer, sel("setOpaque:"), opaque);
+        }
+        let subviews = send0(view, sel("subviews"));
+        if !subviews.is_null() {
+            for i in 0..count(subviews, sel("count")) {
+                let sub = at(subviews, sel("objectAtIndex:"), i);
+                if !sub.is_null() {
+                    let sub_layer = send0(sub, sel("layer"));
+                    if !sub_layer.is_null() {
+                        set_bool(sub_layer, sel("setOpaque:"), opaque);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Attaches (or toggles) a native macOS Liquid Glass backdrop (`NSGlassEffectView` on
+/// macOS 26+, `NSVisualEffectView` fallback on earlier macOS) behind `ns_view`.
+/// Returns `true` when translucency is active.
+pub fn apply_liquid_glass(ns_view: *mut c_void, enabled: bool) -> bool {
+    if ns_view.is_null() {
+        return false;
+    }
+    let active = enabled && !reduce_transparency();
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let set_bool: unsafe extern "C" fn(Id, Sel, i8) = std::mem::transmute(objc_msgSend as *const ());
+        let set_id: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
+        let set_isize: unsafe extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc_msgSend as *const ());
+        let set_usize: unsafe extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const ());
+        let init_rect: unsafe extern "C" fn(Id, Sel, NSRect) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let get_rect: unsafe extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute(objc_msgSend as *const ());
+        let add_sub: unsafe extern "C" fn(Id, Sel, Id, isize, Id) = std::mem::transmute(objc_msgSend as *const ());
+
+        let window = send0(ns_view, sel("window"));
+        let superview = send0(ns_view, sel("superview"));
+
+        if active {
+            if !window.is_null() {
+                set_bool(window, sel("setOpaque:"), 0);
+                let clear = send0(class("NSColor"), sel("clearColor"));
+                set_id(window, sel("setBackgroundColor:"), clear);
+            }
+            set_bool(ns_view, sel("setWantsLayer:"), 1);
+            set_layers_opaque(ns_view, 0);
+
+            let mut glass = GLASS_VIEW.load(std::sync::atomic::Ordering::SeqCst) as Id;
+            if glass.is_null() && !superview.is_null() {
+                let bounds = get_rect(superview, sel("bounds"));
+                let glass_cls = class("NSGlassEffectView");
+                if !glass_cls.is_null() {
+                    let alloc = send0(glass_cls, sel("alloc"));
+                    glass = init_rect(alloc, sel("initWithFrame:"), bounds);
+                    if !glass.is_null() {
+                        set_isize(glass, sel("setStyle:"), 0);
+                    }
+                } else {
+                    let vev_cls = class("NSVisualEffectView");
+                    if !vev_cls.is_null() {
+                        let alloc = send0(vev_cls, sel("alloc"));
+                        glass = init_rect(alloc, sel("initWithFrame:"), bounds);
+                        if !glass.is_null() {
+                            set_isize(glass, sel("setBlendingMode:"), 0); // NSVisualEffectBlendingModeBehindWindow
+                            set_isize(glass, sel("setMaterial:"), 7); // NSVisualEffectMaterialSidebar
+                            set_isize(glass, sel("setState:"), 0); // NSVisualEffectStateFollowsWindowActiveState
+                        }
+                    }
+                }
+                if !glass.is_null() {
+                    set_usize(glass, sel("setAutoresizingMask:"), 18); // WidthSizable | HeightSizable
+                    add_sub(superview, sel("addSubview:positioned:relativeTo:"), glass, -1, ns_view); // NSWindowBelow
+                    GLASS_VIEW.store(glass as usize, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            if !glass.is_null() {
+                set_bool(glass, sel("setHidden:"), 0);
+            }
+        } else {
+            let glass = GLASS_VIEW.load(std::sync::atomic::Ordering::SeqCst) as Id;
+            if !glass.is_null() {
+                set_bool(glass, sel("setHidden:"), 1);
+            }
+            if !window.is_null() {
+                set_bool(window, sel("setOpaque:"), 1);
+                let bg = send0(class("NSColor"), sel("windowBackgroundColor"));
+                set_id(window, sel("setBackgroundColor:"), bg);
+            }
+            set_layers_opaque(ns_view, 1);
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    active
+}

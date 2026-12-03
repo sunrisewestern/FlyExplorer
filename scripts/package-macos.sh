@@ -17,6 +17,7 @@ cargo build --release
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/release/$BIN" "$APP/Contents/MacOS/$BIN"
+cp "assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -29,6 +30,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 	<string>$NAME</string>
 	<key>CFBundleExecutable</key>
 	<string>$BIN</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.flyexplorer.FlyExplorer</string>
 	<key>CFBundleInfoDictionaryVersion</key>

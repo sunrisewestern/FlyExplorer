@@ -106,12 +106,12 @@ impl Sidebar {
         }
     }
 
-    /// What a new sidebar holds: Finder's usual places, the saved servers (in their old
-    /// groups), and the disks.
+    /// What a new sidebar holds: Locations, Favorites, saved servers, and Workspaces.
     fn starting(favs: &[Favorite], legacy_collapsed: &[String]) -> Self {
         let home = dirs::home_dir().unwrap_or_default();
         let folder = |p: std::path::PathBuf| Item::Folder { name: String::new(), path: p.to_string_lossy().to_string() };
         let mut groups = vec![
+            Group { id: 3, name: "Locations".into(), kind: GroupKind::Devices, items: Vec::new(), collapsed: false },
             Group {
                 id: 1,
                 name: "Favorites".into(),
@@ -135,7 +135,6 @@ impl Sidebar {
             groups.push(Group { id: 10 + i as u64, name: n, kind: GroupKind::Custom, items: Vec::new(), collapsed });
         }
         groups.push(Group { id: 4, name: "Workspaces".into(), kind: GroupKind::Workspaces, items: Vec::new(), collapsed: false });
-        groups.push(Group { id: 3, name: "Locations".into(), kind: GroupKind::Devices, items: Vec::new(), collapsed: false });
         Sidebar { groups }
     }
 
@@ -149,19 +148,18 @@ impl Sidebar {
                 g.items.clear();
             }
         }
-        if !self.groups.iter().any(|g| g.kind == GroupKind::Servers) {
-            let id = self.next_id();
-            let at = self.groups.iter().position(|g| g.kind == GroupKind::Devices).unwrap_or(self.groups.len());
-            self.groups.insert(at, Group { id, name: "Servers".into(), kind: GroupKind::Servers, items: Vec::new(), collapsed: false });
-        }
         if !self.groups.iter().any(|g| g.kind == GroupKind::Devices) {
             let id = self.next_id();
-            self.groups.push(Group { id, name: "Locations".into(), kind: GroupKind::Devices, items: Vec::new(), collapsed: false });
+            self.groups.insert(0, Group { id, name: "Locations".into(), kind: GroupKind::Devices, items: Vec::new(), collapsed: false });
+        }
+        if !self.groups.iter().any(|g| g.kind == GroupKind::Servers) {
+            let id = self.next_id();
+            let at = self.groups.iter().position(|g| g.kind == GroupKind::Workspaces).unwrap_or(self.groups.len());
+            self.groups.insert(at, Group { id, name: "Servers".into(), kind: GroupKind::Servers, items: Vec::new(), collapsed: false });
         }
         if !self.groups.iter().any(|g| g.kind == GroupKind::Workspaces) {
             let id = self.next_id();
-            let at = self.groups.iter().position(|g| g.kind == GroupKind::Devices).unwrap_or(self.groups.len());
-            self.groups.insert(at, Group { id, name: "Workspaces".into(), kind: GroupKind::Workspaces, items: Vec::new(), collapsed: false });
+            self.groups.push(Group { id, name: "Workspaces".into(), kind: GroupKind::Workspaces, items: Vec::new(), collapsed: false });
         }
         for f in favs {
             let listed = self.groups.iter().any(|g| g.items.iter().any(|it| *it == Item::Server { fav: f.id }));
@@ -177,6 +175,17 @@ impl Sidebar {
                 .unwrap_or(0);
             self.groups[at].items.push(Item::Server { fav: f.id });
         }
+    }
+
+    /// Restores the default section order: Locations > Favorites > Servers > Workspaces.
+    pub fn reset_order(&mut self) {
+        self.groups.sort_by_key(|g| match g.kind {
+            GroupKind::Devices => 0u8,
+            GroupKind::Custom if g.name == "Favorites" => 1,
+            GroupKind::Custom => 2,
+            GroupKind::Servers => 3,
+            GroupKind::Workspaces => 4,
+        });
     }
 
     pub fn next_id(&self) -> u64 {
@@ -255,19 +264,28 @@ mod tests {
         f.group = "Work".into();
         let mut s = Sidebar::starting(std::slice::from_ref(&f), &[]);
         s.reconcile(std::slice::from_ref(&f));
+        let kinds: Vec<GroupKind> = s.groups.iter().map(|g| g.kind).collect();
+        assert_eq!(kinds, vec![GroupKind::Devices, GroupKind::Custom, GroupKind::Servers, GroupKind::Custom, GroupKind::Workspaces]);
+        assert_eq!(s.groups[1].name, "Favorites");
         let work = s.groups.iter().position(|g| g.name == "Work").unwrap();
         assert_eq!(s.groups[work].items, vec![Item::Server { fav: 7 }]);
         // move Desktop (index 1) to the end of Favorites
-        let n = s.groups[0].items.len();
-        s.move_item((0, 1), 0, n);
-        assert!(matches!(&s.groups[0].items[n - 1], Item::Folder { path, .. } if path.ends_with("Desktop")));
+        let fav_g = s.groups.iter().position(|g| g.name == "Favorites").unwrap();
+        let n = s.groups[fav_g].items.len();
+        s.move_item((fav_g, 1), fav_g, n);
+        assert!(matches!(&s.groups[fav_g].items[n - 1], Item::Folder { path, .. } if path.ends_with("Desktop")));
         // nothing goes into Locations
         let loc = s.groups.iter().position(|g| g.kind == GroupKind::Devices).unwrap();
-        s.move_item((0, 0), loc, 0);
+        s.move_item((fav_g, 0), loc, 0);
         assert!(s.groups[loc].items.is_empty());
-        // groups reorder
-        s.move_group(loc, 0);
+        // groups reorder and reset_order restores Locations > Favorites > Servers > Workspaces
+        let ws = s.groups.iter().position(|g| g.kind == GroupKind::Workspaces).unwrap();
+        s.move_group(ws, 0);
+        assert_eq!(s.groups[0].kind, GroupKind::Workspaces);
+        s.reset_order();
         assert_eq!(s.groups[0].kind, GroupKind::Devices);
+        assert_eq!(s.groups[1].name, "Favorites");
+        assert_eq!(s.groups.last().unwrap().kind, GroupKind::Workspaces);
         // a removed server disappears
         s.reconcile(&[]);
         assert!(s.groups.iter().all(|g| g.items.iter().all(|i| i.fav().is_none())));

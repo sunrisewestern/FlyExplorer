@@ -241,6 +241,8 @@ impl Vfs for SftpVfs {
                 is_dir,
                 size: if is_dir { None } else { st.size },
                 modified: st.mtime.map(|t| UNIX_EPOCH + Duration::from_secs(t)),
+                created: None,
+                mode: st.perm,
                 link,
                 tags: Vec::new(),
             });

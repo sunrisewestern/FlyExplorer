@@ -12,6 +12,8 @@ pub struct Entry {
     pub is_dir: bool,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub mode: Option<u32>,
     /// A symbolic link (or an alias shown through one).
     pub link: bool,
     /// Finder tags (this Mac and mounted shares only).
@@ -362,9 +364,12 @@ fn list_local_opts(dir: &Path, with_tags: bool) -> Res<Vec<Entry>> {
         let link = lmeta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
         // follow symlinks so linked folders open like folders
         let meta = if link { std::fs::metadata(item.path()).or(lmeta) } else { lmeta };
-        let (is_dir, size, modified) = match meta {
-            Ok(m) => (m.is_dir(), Some(m.len()), m.modified().ok()),
-            Err(_) => (false, None, None),
+        let (is_dir, size, modified, created, mode) = match meta {
+            Ok(m) => {
+                use std::os::unix::fs::MetadataExt;
+                (m.is_dir(), Some(m.len()), m.modified().ok(), m.created().ok(), Some(m.mode() & 0o7777))
+            }
+            Err(_) => (false, None, None, None, None),
         };
         let tags = if with_tags { crate::mac::tags(&item.path()) } else { Vec::new() };
         out.push(Entry {
@@ -372,6 +377,8 @@ fn list_local_opts(dir: &Path, with_tags: bool) -> Res<Vec<Entry>> {
             is_dir,
             size: if is_dir { None } else { size },
             modified,
+            created,
+            mode,
             link,
             tags,
         });

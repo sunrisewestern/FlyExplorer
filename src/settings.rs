@@ -51,6 +51,98 @@ pub enum Split {
     Horizontal,
 }
 
+/// Optional list-view columns (Name is always shown first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListColumn {
+    DateModified,
+    DateCreated,
+    Size,
+    Kind,
+    Permissions,
+    Tags,
+    Extension,
+}
+
+impl ListColumn {
+    pub const ALL: [ListColumn; 7] = [
+        ListColumn::DateModified,
+        ListColumn::DateCreated,
+        ListColumn::Size,
+        ListColumn::Kind,
+        ListColumn::Permissions,
+        ListColumn::Tags,
+        ListColumn::Extension,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ListColumn::DateModified => "Date Modified",
+            ListColumn::DateCreated => "Date Created",
+            ListColumn::Size => "Size",
+            ListColumn::Kind => "Kind",
+            ListColumn::Permissions => "Permissions",
+            ListColumn::Tags => "Tags",
+            ListColumn::Extension => "Extension",
+        }
+    }
+
+    pub fn default_width(self) -> f32 {
+        match self {
+            ListColumn::DateModified => 170.0,
+            ListColumn::DateCreated => 170.0,
+            ListColumn::Size => 80.0,
+            ListColumn::Kind => 120.0,
+            ListColumn::Permissions => 96.0,
+            ListColumn::Tags => 110.0,
+            ListColumn::Extension => 72.0,
+        }
+    }
+
+    pub fn right_align(self) -> bool {
+        matches!(self, ListColumn::Size)
+    }
+
+    pub fn default_visible() -> Vec<ListColumn> {
+        vec![ListColumn::DateModified, ListColumn::Size, ListColumn::Kind]
+    }
+}
+
+/// How files in a pane can be grouped into sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBy {
+    #[default]
+    None,
+    Kind,
+    DateModified,
+    Size,
+    NameInitial,
+    Tags,
+}
+
+impl GroupBy {
+    pub const ALL: [GroupBy; 6] = [
+        GroupBy::None,
+        GroupBy::Kind,
+        GroupBy::DateModified,
+        GroupBy::Size,
+        GroupBy::NameInitial,
+        GroupBy::Tags,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            GroupBy::None => "None",
+            GroupBy::Kind => "Kind",
+            GroupBy::DateModified => "Date Modified",
+            GroupBy::Size => "Size",
+            GroupBy::NameInitial => "Name",
+            GroupBy::Tags => "Tags",
+        }
+    }
+}
+
 /// Terminal apps "Open in Terminal" can use; anything else is opened by its app name.
 pub const TERMINALS: [&str; 7] = ["Terminal", "iTerm", "Ghostty", "Warp", "WezTerm", "kitty", "Alacritty"];
 
@@ -79,6 +171,10 @@ pub struct Settings {
     pub terminal: String,
     /// List view widths of Date Modified, Size and Kind; Name takes the rest.
     pub col_widths: [f32; 3],
+    /// Which optional columns are shown in List view, in display order.
+    pub visible_columns: Vec<ListColumn>,
+    /// Widths for columns other than DateModified / Size / Kind.
+    pub extra_col_widths: std::collections::BTreeMap<ListColumn, f32>,
     /// Keyboard shortcuts changed from the defaults: action name -> chords like "cmd+shift+T".
     /// An empty list means the action has no shortcut.
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
@@ -86,10 +182,39 @@ pub struct Settings {
     pub sync_rsync: bool,
     /// The toolbar's buttons, in order (see ui::TOOL_ITEMS); "space" starts a new group.
     pub toolbar: Vec<String>,
+    /// macOS Liquid Glass window translucency.
+    pub liquid_glass: bool,
+    /// Reopen the previous session's open tabs and closed-tab history on launch.
+    pub reopen_last_tabs: bool,
+    /// Keep folders above files when sorting.
+    pub folders_first: bool,
+    /// Default grouping for newly opened tabs.
+    pub default_group_by: GroupBy,
 }
 
 pub fn default_toolbar() -> Vec<String> {
-    ["view", "layout", "space", "newfolder", "info", "trash", "terminal", "connect", "space", "hidden", "mirror", "sync"].iter().map(|s| s.to_string()).collect()
+    ["view", "sort", "layout", "space", "newfolder", "info", "trash", "terminal", "connect", "space", "hidden", "mirror", "sync"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Strips leading/trailing `"space"` tokens and collapses consecutive `"space"` tokens.
+pub fn normalize_toolbar(items: &mut Vec<String>) {
+    let mut out = Vec::with_capacity(items.len());
+    for id in items.drain(..) {
+        if id == "space" {
+            if !out.is_empty() && out.last().map(|s: &String| s.as_str()) != Some("space") {
+                out.push(id);
+            }
+        } else {
+            out.push(id);
+        }
+    }
+    while out.last().map(|s| s.as_str()) == Some("space") {
+        out.pop();
+    }
+    *items = out;
 }
 
 impl Default for Settings {
@@ -110,14 +235,42 @@ impl Default for Settings {
             sidebar_hidden: false,
             terminal: "Terminal".into(),
             col_widths: [170.0, 80.0, 120.0],
+            visible_columns: ListColumn::default_visible(),
+            extra_col_widths: Default::default(),
             shortcuts: Default::default(),
             sync_rsync: true,
             toolbar: default_toolbar(),
+            liquid_glass: true,
+            reopen_last_tabs: true,
+            folders_first: true,
+            default_group_by: GroupBy::None,
         }
     }
 }
 
 impl Settings {
+    pub fn col_width(&self, col: ListColumn) -> f32 {
+        let raw = match col {
+            ListColumn::DateModified => self.col_widths[0],
+            ListColumn::Size => self.col_widths[1],
+            ListColumn::Kind => self.col_widths[2],
+            other => self.extra_col_widths.get(&other).copied().unwrap_or_else(|| other.default_width()),
+        };
+        if raw.is_finite() { raw.max(50.0) } else { col.default_width() }
+    }
+
+    pub fn set_col_width(&mut self, col: ListColumn, w: f32) {
+        let clamped = if w.is_finite() { w.max(50.0) } else { col.default_width() };
+        match col {
+            ListColumn::DateModified => self.col_widths[0] = clamped,
+            ListColumn::Size => self.col_widths[1] = clamped,
+            ListColumn::Kind => self.col_widths[2] = clamped,
+            other => {
+                self.extra_col_widths.insert(other, clamped);
+            }
+        }
+    }
+
     pub fn load() -> Self {
         std::fs::read_to_string(app_dir().join("settings.json"))
             .ok()
@@ -168,5 +321,57 @@ pub fn load_workspaces() -> Vec<Workspace> {
 pub fn save_workspaces(list: &[Workspace]) {
     if let Ok(t) = serde_json::to_string_pretty(list) {
         let _ = std::fs::write(app_dir().join("workspaces.json"), t);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedClosedTab {
+    pub side: usize,
+    pub server: Option<Favorite>,
+    pub path: String,
+    #[serde(default)]
+    pub view: ViewMode,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub sides: [Vec<WsTab>; 2],
+    pub current: [usize; 2],
+    pub active: usize,
+    #[serde(default)]
+    pub closed: Vec<SavedClosedTab>,
+}
+
+pub fn load_session() -> Option<Session> {
+    std::fs::read_to_string(app_dir().join("session.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+pub fn save_session(s: &Session) {
+    if let Ok(t) = serde_json::to_string_pretty(s) {
+        let _ = std::fs::write(app_dir().join("session.json"), t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_toolbar_spaces_and_legacy_json() {
+        let mut items: Vec<String> = ["space", "view", "space", "space", "sort", "space"].iter().map(|s| s.to_string()).collect();
+        normalize_toolbar(&mut items);
+        assert_eq!(items, vec!["view", "space", "sort"]);
+
+        let legacy: Settings = serde_json::from_str(r#"{"show_hidden": true, "col_widths": [150.0, 90.0, 110.0]}"#).unwrap();
+        assert!(legacy.show_hidden);
+        assert!(legacy.liquid_glass);
+        assert!(legacy.reopen_last_tabs);
+        assert!(legacy.folders_first);
+        assert_eq!(legacy.visible_columns, ListColumn::default_visible());
+        assert_eq!(legacy.col_width(ListColumn::Size), 90.0);
     }
 }

@@ -4,7 +4,8 @@
 //! shortcuts are taken off so typing (⌘A, ⌘C, ⌘V, ⌘Z, ⌘⌫ …) goes to the text.
 
 use crate::actions::{Action, Chord};
-use crate::app::App;
+use crate::app::{App, SortKey};
+use crate::settings::{GroupBy, ListColumn};
 use egui::Key;
 use muda::accelerator::{Accelerator, Code, Modifiers as MM};
 use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -17,6 +18,9 @@ pub enum MenuCmd {
     Sidebar(usize, usize),
     Workspace(usize),
     DeleteWorkspace(usize),
+    Sort(SortKey),
+    Group(GroupBy),
+    ToggleColumn(ListColumn),
     Quit,
 }
 
@@ -37,6 +41,9 @@ struct Tracked {
 pub struct NativeMenu {
     _menu: Menu,
     items: Vec<Tracked>,
+    sort_items: Vec<(SortKey, CheckMenuItem)>,
+    group_items: Vec<(GroupBy, CheckMenuItem)>,
+    col_items: Vec<(ListColumn, CheckMenuItem)>,
     favorites: Submenu,
     workspaces: Submenu,
     /// Fixed items at the top of Favorites and Workspaces (kept when the lists are rebuilt).
@@ -46,11 +53,12 @@ pub struct NativeMenu {
     events: Receiver<String>,
 }
 
-const CHECKABLE: [Action; 9] = [
+const CHECKABLE: [Action; 10] = [
     Action::AsList,
     Action::AsIcons,
     Action::AsColumns,
     Action::ShowHidden,
+    Action::KeepFoldersFirst,
     Action::AutoSizes,
     Action::SyncBrowsing,
     Action::SideBySide,
@@ -201,6 +209,32 @@ impl NativeMenu {
             add(&view, a);
         }
         sep(&view);
+        let sort_sub = Submenu::new("Sort By", true);
+        let mut sort_items = Vec::new();
+        for (i, key) in SortKey::ALL.iter().enumerate() {
+            let it = CheckMenuItem::with_id(format!("sort:{i}"), key.title(), true, app.panes[app.active].sort == *key, None);
+            let _ = sort_sub.append(&it);
+            sort_items.push((*key, it));
+        }
+        let _ = view.append(&sort_sub);
+        let group_sub = Submenu::new("Group By", true);
+        let mut group_items = Vec::new();
+        for (i, grp) in GroupBy::ALL.iter().enumerate() {
+            let it = CheckMenuItem::with_id(format!("grp:{i}"), grp.title(), true, app.panes[app.active].group_by == *grp, None);
+            let _ = group_sub.append(&it);
+            group_items.push((*grp, it));
+        }
+        let _ = view.append(&group_sub);
+        let col_sub = Submenu::new("Columns", true);
+        let mut col_items = Vec::new();
+        for (i, col) in ListColumn::ALL.iter().enumerate() {
+            let it = CheckMenuItem::with_id(format!("col:{i}"), col.title(), true, app.settings.visible_columns.contains(col), None);
+            let _ = col_sub.append(&it);
+            col_items.push((*col, it));
+        }
+        let _ = view.append(&col_sub);
+        add(&view, KeepFoldersFirst);
+        sep(&view);
         for a in [SideBySide, TopBottom, SinglePane, SwapPanes] {
             add(&view, a);
         }
@@ -249,7 +283,7 @@ impl NativeMenu {
         menu.init_for_nsapp();
         window.set_as_windows_menu_for_nsapp();
         let items = items.into_inner();
-        let mut m = NativeMenu { _menu: menu, items, favorites, workspaces, fav_fixed, ws_fixed, dyn_sig: String::new(), events: rx };
+        let mut m = NativeMenu { _menu: menu, items, sort_items, group_items, col_items, favorites, workspaces, fav_fixed, ws_fixed, dyn_sig: String::new(), events: rx };
         m.sync(app, true);
         Some(m)
     }
@@ -265,6 +299,9 @@ impl NativeMenu {
                 ["s", g, i] => g.parse().ok().zip(i.parse().ok()).map(|(g, i)| MenuCmd::Sidebar(g, i)),
                 ["w", i] => i.parse().ok().map(MenuCmd::Workspace),
                 ["wd", i] => i.parse().ok().map(MenuCmd::DeleteWorkspace),
+                ["sort", i] => i.parse::<usize>().ok().and_then(|k| SortKey::ALL.get(k).copied()).map(MenuCmd::Sort),
+                ["grp", i] => i.parse::<usize>().ok().and_then(|k| GroupBy::ALL.get(k).copied()).map(MenuCmd::Group),
+                ["col", i] => i.parse::<usize>().ok().and_then(|k| ListColumn::ALL.get(k).copied()).map(MenuCmd::ToggleColumn),
                 _ => None,
             };
             out.extend(cmd);
@@ -320,6 +357,27 @@ impl NativeMenu {
             t.accel = accel;
         }
         crate::mac::clear_key_equivalents(&cleared);
+        let p = &app.panes[app.active];
+        for (key, it) in &self.sort_items {
+            let on = !p.blank && p.sort == *key;
+            if it.is_checked() != on {
+                it.set_checked(on);
+            }
+            it.set_enabled(!p.blank);
+        }
+        for (grp, it) in &self.group_items {
+            let on = !p.blank && p.group_by == *grp;
+            if it.is_checked() != on {
+                it.set_checked(on);
+            }
+            it.set_enabled(!p.blank);
+        }
+        for (col, it) in &self.col_items {
+            let on = app.settings.visible_columns.contains(col);
+            if it.is_checked() != on {
+                it.set_checked(on);
+            }
+        }
         self.sync_lists(app, keys_on);
     }
 

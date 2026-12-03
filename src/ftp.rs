@@ -87,6 +87,8 @@ impl FtpVfs {
             is_dir: f.is_directory(),
             size: if f.is_directory() { None } else { Some(f.size() as u64) },
             modified: Some(f.modified()),
+            created: None,
+            mode: None,
             link: f.is_symlink(),
             name,
             tags: Vec::new(),

@@ -4,7 +4,7 @@
 use crate::actions::Action;
 use crate::favorites::{self, Favorite, Protocol};
 use crate::jobs::{self, lock, Conn, Item, Kind, Msg, Op, Output, Retry, Work};
-use crate::settings::{self, Policy, Settings, ViewMode, Workspace, WsTab};
+use crate::settings::{self, GroupBy, Policy, SavedClosedTab, Session, Settings, ViewMode, Workspace, WsTab};
 use crate::vfs::{self, Entry, Info, LocalVfs, Res, Vfs};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Index, IndexMut};
@@ -14,12 +14,75 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortKey {
     Name,
     Size,
     Date,
+    Created,
     Kind,
+    Tags,
+}
+
+impl SortKey {
+    pub const ALL: [SortKey; 6] = [
+        SortKey::Name,
+        SortKey::Date,
+        SortKey::Created,
+        SortKey::Size,
+        SortKey::Kind,
+        SortKey::Tags,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SortKey::Name => "Name",
+            SortKey::Date => "Date Modified",
+            SortKey::Created => "Date Created",
+            SortKey::Size => "Size",
+            SortKey::Kind => "Kind",
+            SortKey::Tags => "Tags",
+        }
+    }
+}
+
+/// Natural case-insensitive comparison: numeric runs compare by value (`file2` < `file10`).
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let is = i;
+            let js = j;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let az = &ab[is..i];
+            let bz = &bb[js..j];
+            let an = az.iter().position(|&c| c != b'0').map(|k| &az[k..]).unwrap_or(&[]);
+            let bn = bz.iter().position(|&c| c != b'0').map(|k| &bz[k..]).unwrap_or(&[]);
+            let ord = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn)).then_with(|| az.len().cmp(&bz.len()));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ca = ab[i..].iter().next().and_then(|_| a[i..].chars().next());
+            let cb = bb[j..].iter().next().and_then(|_| b[j..].chars().next());
+            let (Some(ca), Some(cb)) = (ca, cb) else { break };
+            let ord = ca.to_lowercase().cmp(cb.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += ca.len_utf8();
+            j += cb.len_utf8();
+        }
+    }
+    ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
@@ -50,6 +113,8 @@ pub struct Pane {
     pub seq: u64,
     pub sort: SortKey,
     pub asc: bool,
+    pub group_by: GroupBy,
+    pub collapsed_groups: HashSet<String>,
     pub scroll_to_cursor: bool,
     pub view: ViewMode,
     pub pinned: bool,
@@ -102,6 +167,8 @@ impl Pane {
             seq: 0,
             sort: SortKey::Name,
             asc: true,
+            group_by: GroupBy::None,
+            collapsed_groups: HashSet::new(),
             scroll_to_cursor: false,
             view: ViewMode::List,
             pinned: false,
@@ -137,6 +204,7 @@ impl Pane {
         p.view = self.view;
         p.sort = self.sort;
         p.asc = self.asc;
+        p.group_by = self.group_by;
         p.secret = self.secret.clone();
         p
     }
@@ -154,21 +222,27 @@ impl Pane {
         if e.is_dir { self.sizes.get(&e.name).copied() } else { e.size }
     }
 
-    pub fn sort_entries(&mut self) {
+    pub fn sort_entries(&mut self, folders_first: bool) {
         let key = self.sort;
         let asc = self.asc;
         let sizes = &self.sizes;
         let size_of = |e: &Entry| if e.is_dir { sizes.get(&e.name).copied().unwrap_or(0) } else { e.size.unwrap_or(0) };
         self.entries.sort_by(|a, b| {
-            // folders first (estimated default)
-            b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let dir_ord = if folders_first { b.is_dir.cmp(&a.is_dir) } else { std::cmp::Ordering::Equal };
+            dir_ord.then_with(|| {
                 let o = match key {
-                    SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    SortKey::Name => natural_cmp(&a.name, &b.name),
                     SortKey::Size => size_of(a).cmp(&size_of(b)),
                     SortKey::Date => a.modified.cmp(&b.modified),
-                    SortKey::Kind => crate::ui::kind_of(a).cmp(&crate::ui::kind_of(b)),
+                    SortKey::Created => a.created.cmp(&b.created),
+                    SortKey::Kind => crate::ui::kind_of(a).to_lowercase().cmp(&crate::ui::kind_of(b).to_lowercase()),
+                    SortKey::Tags => {
+                        let ta = a.tags.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "\u{10ffff}".into());
+                        let tb = b.tags.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "\u{10ffff}".into());
+                        ta.cmp(&tb)
+                    }
                 };
-                let o = o.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                let o = o.then_with(|| natural_cmp(&a.name, &b.name));
                 if asc { o } else { o.reverse() }
             })
         });
@@ -380,6 +454,12 @@ pub enum QoTarget {
     Entry(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolbarDrag {
+    Bar(usize),
+    Palette(usize),
+}
+
 pub enum Dialog {
     Connect {
         fav: Favorite,
@@ -397,7 +477,7 @@ pub enum Dialog {
     ConfirmEmptyTrash,
     ConfirmRemoveServer { fav: Favorite },
     ConfirmDeleteWorkspace { index: usize },
-    CustomizeToolbar { items: Vec<String> },
+    CustomizeToolbar { items: Vec<String>, drag: Option<ToolbarDrag> },
     Conflict { kind: Kind, items: Vec<Item>, clashes: Vec<String>, src: Conn, src_dir: String, dest: Dest },
     Prompt { title: String, text: String, purpose: Prompt },
     Message(String),
@@ -445,6 +525,7 @@ pub struct App {
     pub favorites: Vec<Favorite>,
     pub settings: Settings,
     settings_dirty: Option<Instant>,
+    session_dirty: Option<Instant>,
     pub workspaces: Vec<Workspace>,
     pub filter: String,
     pub sync_browsing: bool,
@@ -490,6 +571,9 @@ pub struct App {
     /// (system clipboard change count, it holds files)
     pb_files: std::cell::Cell<(isize, bool)>,
     pub menu: Option<crate::menu::NativeMenu>,
+    pub ns_view: Option<usize>,
+    pub glass_on: bool,
+    pub file_icons: Option<egui::TextureHandle>,
 }
 
 fn display_dir(p: &str) -> String {
@@ -527,7 +611,18 @@ pub fn resolve_path(typed: &str, current: &str, home: &str) -> String {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
-        Self::with_ctx(cc.egui_ctx.clone(), screenshot)
+        let mut app = Self::with_ctx(cc.egui_ctx.clone(), screenshot);
+        #[cfg(target_os = "macos")]
+        if app.screenshot.is_none() {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = cc.window_handle() {
+                if let RawWindowHandle::AppKit(h) = handle.as_raw() {
+                    app.ns_view = Some(h.ns_view.as_ptr() as usize);
+                    app.sync_liquid_glass();
+                }
+            }
+        }
+        app
     }
 
     pub fn with_ctx(ctx: egui::Context, screenshot: Option<PathBuf>) -> Self {
@@ -537,14 +632,22 @@ impl App {
         let right = if std::path::Path::new("/Applications").exists() { "/Applications".to_string() } else { home.clone() };
         let mut favorites = favorites::load();
         favorites.sort_by_key(|f| f.id);
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        if settings.visible_columns.is_empty() {
+            settings.visible_columns = settings::ListColumn::default_visible();
+        }
         let keymap = crate::actions::Keymap::new(&settings.shortcuts);
         let sidebar = crate::sidebar::Sidebar::load(&favorites, &settings.collapsed_groups);
+        let default_group_by = settings.default_group_by;
+        let mut p0 = Pane::local(home.clone());
+        let mut p1 = Pane::local(right.clone());
+        p0.group_by = default_group_by;
+        p1.group_by = default_group_by;
         let mut app = App {
             panes: Panes {
                 sides: [
-                    Side { tabs: vec![Pane::local(home.clone())], cur: 0 },
-                    Side { tabs: vec![Pane::local(right.clone())], cur: 0 },
+                    Side { tabs: vec![p0], cur: 0 },
+                    Side { tabs: vec![p1], cur: 0 },
                 ],
             },
             active: 0,
@@ -553,6 +656,7 @@ impl App {
             favorites,
             settings,
             settings_dirty: None,
+            session_dirty: None,
             workspaces: settings::load_workspaces(),
             filter: String::new(),
             sync_browsing: false,
@@ -589,13 +693,38 @@ impl App {
             last_fired: None,
             pb_files: std::cell::Cell::new((-1, false)),
             menu: None,
+            ns_view: None,
+            glass_on: false,
+            file_icons: None,
         };
         if app.screenshot.is_none() {
             crate::mac::watch_navigation(app.ctx.clone());
         }
         app.menu = crate::menu::NativeMenu::new(&app);
-        app.navigate(0, home, false, None);
-        app.navigate(1, right, false, None);
+        let restored = if app.screenshot.is_none() && app.settings.reopen_last_tabs {
+            if let Some(sess) = settings::load_session() {
+                app.closed = sess
+                    .closed
+                    .into_iter()
+                    .map(|c| ClosedTab { side: c.side, server: c.server, path: c.path, view: c.view, pinned: c.pinned })
+                    .collect();
+                let ws = Workspace { name: String::new(), sides: sess.sides, current: sess.current, active: sess.active };
+                if !ws.sides[0].is_empty() || !ws.sides[1].is_empty() {
+                    app.open_workspace(&ws);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !restored {
+            app.navigate(0, home, false, None);
+            app.navigate(1, right, false, None);
+        }
         app
     }
 
@@ -610,6 +739,48 @@ impl App {
             return;
         }
         self.settings_dirty.get_or_insert_with(Instant::now);
+    }
+
+    pub fn session_changed(&mut self) {
+        if self.screenshot.is_some() {
+            return;
+        }
+        self.session_dirty.get_or_insert_with(Instant::now);
+    }
+
+    pub fn save_session(&self) {
+        if self.screenshot.is_some() {
+            return;
+        }
+        let ws = self.current_workspace(String::new());
+        let closed = self
+            .closed
+            .iter()
+            .map(|c| SavedClosedTab { side: c.side, server: c.server.clone(), path: c.path.clone(), view: c.view, pinned: c.pinned })
+            .collect();
+        settings::save_session(&Session { sides: ws.sides, current: ws.current, active: ws.active, closed });
+    }
+
+    pub fn sync_liquid_glass(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(ptr) = self.ns_view {
+            self.glass_on = crate::mac::apply_liquid_glass(ptr as *mut std::ffi::c_void, self.settings.liquid_glass);
+            return;
+        }
+        self.glass_on = false;
+    }
+
+    pub fn glass_active(&self) -> bool {
+        self.glass_on
+    }
+
+    pub fn resort_all(&mut self) {
+        let ff = self.settings.folders_first;
+        for side in &mut self.panes.sides {
+            for t in &mut side.tabs {
+                t.sort_entries(ff);
+            }
+        }
     }
 
     /// Runs a command once, even when the menu bar and the keyboard both report its shortcut.
@@ -698,6 +869,7 @@ impl App {
             let _ = tx.send(Msg::Listed { uid, seq, path, result, select });
             ctx.request_repaint();
         });
+        self.session_changed();
     }
 
     pub fn refresh(&mut self, side: usize) {
@@ -848,7 +1020,10 @@ impl App {
     // -------------------------------------------------------------- tabs
 
     /// Adds a tab after the current one (or in place of the empty panel) and shows it.
-    pub fn add_tab(&mut self, side: usize, pane: Pane) -> u64 {
+    pub fn add_tab(&mut self, side: usize, mut pane: Pane) -> u64 {
+        if pane.group_by == GroupBy::None {
+            pane.group_by = self.settings.default_group_by;
+        }
         let uid = pane.uid;
         let s = &mut self.panes.sides[side];
         if s.tabs.len() == 1 && s.tabs[0].blank {
@@ -859,6 +1034,7 @@ impl App {
             s.cur += 1;
         }
         self.active = side;
+        self.session_changed();
         uid
     }
 
@@ -903,6 +1079,7 @@ impl App {
         gone.size_cancel.store(true, Ordering::Relaxed);
         self.release(gone.conn);
         self.refresh(side);
+        self.session_changed();
     }
 
     /// Moves a tab to position `at` of pane `to` (counted before the move); a pane left
@@ -927,6 +1104,7 @@ impl App {
             if !was_cur {
                 self.refresh(to);
             }
+            self.session_changed();
             return;
         }
         let s = &mut self.panes.sides[from];
@@ -949,6 +1127,7 @@ impl App {
         self.active = to;
         self.refresh(from);
         self.refresh(to);
+        self.session_changed();
     }
 
     /// Closes every tab of a pane, pinned ones too, leaving an empty panel.
@@ -959,11 +1138,22 @@ impl App {
             t.size_cancel.store(true, Ordering::Relaxed);
             self.release(t.conn);
         }
+        self.session_changed();
     }
 
     /// Opens the last closed tab again, where it was.
     pub fn reopen_tab(&mut self) {
-        let Some(c) = self.closed.pop() else { return };
+        if let Some(last) = self.closed.len().checked_sub(1) {
+            self.reopen_closed_at(last);
+        }
+    }
+
+    /// Opens a specific entry from the closed-tab stack again.
+    pub fn reopen_closed_at(&mut self, index: usize) {
+        if index >= self.closed.len() {
+            return;
+        }
+        let c = self.closed.remove(index);
         let side = c.side.min(1);
         match c.server {
             None => {
@@ -998,6 +1188,7 @@ impl App {
                 }
             }
         }
+        self.session_changed();
     }
 
     /// Pins or unpins a tab; pinned tabs sit first, in the order they were pinned.
@@ -1011,6 +1202,7 @@ impl App {
         let at = if tab.pinned { pinned } else { pinned.max(index.min(s.tabs.len())) };
         s.tabs.insert(at, tab);
         s.cur = s.tabs.iter().position(|t| t.uid == cur_uid).unwrap_or(0);
+        self.session_changed();
     }
 
     pub fn select_tab(&mut self, side: usize, index: usize) {
@@ -1019,6 +1211,7 @@ impl App {
             self.refresh(side);
         }
         self.active = side;
+        self.session_changed();
     }
 
     pub fn close_other_tabs(&mut self, side: usize, keep: usize) {
@@ -1605,13 +1798,14 @@ impl App {
                     }
                 }
                 Msg::DirSize { uid, dir, name, size } => {
+                    let ff = self.settings.folders_first;
                     if let Some(p) = self.panes.by_uid(uid) {
                         if p.path == dir {
                             p.sizing.remove(&name);
                             if let Ok(n) = size {
                                 p.sizes.insert(name, n);
                                 if p.sort == SortKey::Size {
-                                    p.sort_entries();
+                                    p.sort_entries(ff);
                                 }
                             }
                         }
@@ -1670,6 +1864,10 @@ impl App {
         if self.settings_dirty.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(false) {
             self.settings.save();
             self.settings_dirty = None;
+        }
+        if self.session_dirty.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(false) {
+            self.save_session();
+            self.session_dirty = None;
         }
     }
 
@@ -1794,6 +1992,7 @@ impl App {
 
     fn on_listed(&mut self, uid: u64, seq: u64, path: String, result: Res<Vec<Entry>>, select: Option<String>) {
         let auto_sizes = self.settings.auto_folder_sizes;
+        let folders_first = self.settings.folders_first;
         let Some(p) = self.panes.by_uid(uid) else { return };
         if seq != p.seq {
             return;
@@ -1809,7 +2008,7 @@ impl App {
                 p.path = path.clone();
                 p.entries = list;
                 p.error = None;
-                p.sort_entries();
+                p.sort_entries(folders_first);
                 p.cols.insert(path.clone(), p.entries.clone());
                 if same {
                     let names: BTreeSet<String> = p.entries.iter().map(|e| e.name.clone()).collect();
@@ -2457,6 +2656,7 @@ impl App {
                 let mut p = Pane::local(t.path.clone());
                 p.pinned = t.pinned;
                 p.view = t.view;
+                p.group_by = self.settings.default_group_by;
                 if let Some(f) = &t.server {
                     p.title = f.display_name();
                     p.protocol = Some(f.protocol);
@@ -2502,7 +2702,7 @@ impl App {
             // an empty panel: only what makes or finds a tab
             return matches!(
                 action,
-                NewTab | ReopenTab | Connect | Settings | QuickOpen | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
+                NewTab | ReopenTab | Connect | Settings | QuickOpen | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
             ) && match action {
                 ReopenTab => !self.closed.is_empty(),
                 Undo => !self.undo.is_empty(),
@@ -2543,6 +2743,7 @@ impl App {
             Action::AsIcons => Some(p.view == ViewMode::Icons),
             Action::AsColumns => Some(p.view == ViewMode::Columns),
             Action::ShowHidden => Some(self.settings.show_hidden),
+            Action::KeepFoldersFirst => Some(self.settings.folders_first),
             Action::AutoSizes => Some(self.settings.auto_folder_sizes),
             Action::SyncBrowsing => Some(self.sync_browsing),
             Action::PinTab => Some(p.pinned),
@@ -2618,7 +2819,9 @@ impl App {
                 self.settings.sidebar_hidden = !self.settings.sidebar_hidden;
                 self.settings_changed();
             }
-            CustomizeToolbar => self.dialog = Some(Dialog::CustomizeToolbar { items: self.settings.toolbar.clone() }),
+            CustomizeToolbar => {
+                self.dialog = Some(Dialog::CustomizeToolbar { items: self.settings.toolbar.clone(), drag: None })
+            }
             CloseTab => {
                 let cur = self.panes.sides[a].cur;
                 self.close_tab(a, cur);
@@ -2712,6 +2915,11 @@ impl App {
             AsColumns => self.set_view(ViewMode::Columns),
             ShowHidden => {
                 self.settings.show_hidden = !self.settings.show_hidden;
+                self.settings_changed();
+            }
+            KeepFoldersFirst => {
+                self.settings.folders_first = !self.settings.folders_first;
+                self.resort_all();
                 self.settings_changed();
             }
             CalcSize => {
@@ -2828,6 +3036,82 @@ impl App {
                 } else {
                     self.panes[a].select_only(&name);
                 }
+            }
+        }
+    }
+}
+
+/// Grouping bucket `(sort_rank, display_title)` for an entry under `GroupBy`.
+pub fn group_label(e: &Entry, by: GroupBy, pane: &Pane) -> (u8, String) {
+    match by {
+        GroupBy::None => (0, String::new()),
+        GroupBy::Kind => {
+            if e.is_dir {
+                return if e.name.ends_with(".app") { (1, "Applications".into()) } else { (0, "Folders".into()) };
+            }
+            let ext = e.name.rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
+            match ext.as_str() {
+                "png" | "jpg" | "jpeg" | "gif" | "heic" | "webp" | "tiff" | "svg" | "bmp" | "ico" | "psd" => (2, "Images".into()),
+                "pdf" | "txt" | "md" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "csv" | "tex" => (3, "Documents".into()),
+                "rs" | "js" | "jsx" | "ts" | "tsx" | "py" | "go" | "c" | "cpp" | "h" | "hpp" | "swift" | "java" | "kt" | "rb" | "php"
+                | "cs" | "lua" | "zig" | "html" | "css" | "scss" | "vue" | "svelte" | "json" | "toml" | "yml" | "yaml" | "xml" | "sh"
+                | "sql" => (4, "Source Code".into()),
+                "mp3" | "wav" | "m4a" | "flac" | "aac" | "ogg" => (5, "Audio".into()),
+                "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => (6, "Movies".into()),
+                "zip" | "gz" | "tar" | "tgz" | "7z" | "rar" | "dmg" | "xz" | "bz2" => (7, "Archives".into()),
+                _ => (8, "Other".into()),
+            }
+        }
+        GroupBy::DateModified => {
+            use chrono::{Datelike, Local};
+            let Some(t) = e.modified else { return (255, "No Date".into()) };
+            let d: chrono::DateTime<Local> = t.into();
+            let date = d.date_naive();
+            let today = Local::now().date_naive();
+            let days = today.signed_duration_since(date).num_days();
+            if days <= 0 {
+                (0, "Today".into())
+            } else if days == 1 {
+                (1, "Yesterday".into())
+            } else if days <= 7 {
+                (2, "Previous 7 Days".into())
+            } else if days <= 30 {
+                (3, "Previous 30 Days".into())
+            } else if date.year() == today.year() {
+                (4, "Earlier This Year".into())
+            } else {
+                let rank = (2100 - date.year().clamp(1900, 2095)) as u8;
+                (rank, date.year().to_string())
+            }
+        }
+        GroupBy::Size => {
+            if e.is_dir {
+                return (0, "Folders".into());
+            }
+            match pane.entry_size(e) {
+                None => (5, "Unknown".into()),
+                Some(0) => (4, "Empty (0 B)".into()),
+                Some(s) if s < 1_000_000 => (3, "Small (< 1 MB)".into()),
+                Some(s) if s <= 100_000_000 => (2, "Medium (1–100 MB)".into()),
+                Some(_) => (1, "Large (> 100 MB)".into()),
+            }
+        }
+        GroupBy::NameInitial => {
+            let Some(ch) = e.name.chars().next() else { return (27, "#".into()) };
+            if ch.is_ascii_digit() {
+                (0, "0–9".into())
+            } else if ch.is_ascii_alphabetic() {
+                let u = ch.to_ascii_uppercase();
+                ((u as u8 - b'A') + 1, u.to_string())
+            } else {
+                (27, "#".into())
+            }
+        }
+        GroupBy::Tags => {
+            if let Some(first) = e.tags.first() {
+                (0, first.clone())
+            } else {
+                (1, "Untagged".into())
             }
         }
     }
@@ -2959,5 +3243,34 @@ mod tests {
         assert_eq!(resolve_path("../b/./c", "/x/a", "/h"), "/x/b/c");
         assert_eq!(resolve_path("/", "/x", "/h"), "/");
         assert_eq!(resolve_path("sub", "/x", "/h"), "/x/sub");
+    }
+
+    #[test]
+    fn natural_sort_and_grouping() {
+        use std::cmp::Ordering;
+        assert_eq!(natural_cmp("file2.txt", "file10.txt"), Ordering::Less);
+        assert_eq!(natural_cmp("Alpha", "beta"), Ordering::Less);
+
+        let mut p = Pane::local("/tmp".into());
+        p.entries = vec![
+            Entry { name: "z.txt".into(), is_dir: false, size: Some(10), ..Default::default() },
+            Entry { name: "b_dir".into(), is_dir: true, ..Default::default() },
+            Entry { name: "a.txt".into(), is_dir: false, size: Some(2_000_000), ..Default::default() },
+        ];
+        p.sort = SortKey::Name;
+        p.asc = true;
+        p.sort_entries(true);
+        assert_eq!(p.entries[0].name, "b_dir");
+        assert_eq!(p.entries[1].name, "a.txt");
+
+        p.sort_entries(false);
+        assert_eq!(p.entries[0].name, "a.txt");
+        assert_eq!(p.entries[1].name, "b_dir");
+        assert_eq!(p.entries[2].name, "z.txt");
+
+        assert_eq!(group_label(&p.entries[1], GroupBy::Kind, &p).1, "Folders");
+        assert_eq!(group_label(&p.entries[0], GroupBy::Kind, &p).1, "Documents");
+        assert_eq!(group_label(&p.entries[0], GroupBy::Size, &p).1, "Medium (1–100 MB)");
+        assert_eq!(group_label(&p.entries[2], GroupBy::NameInitial, &p).1, "Z");
     }
 }

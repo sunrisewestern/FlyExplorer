@@ -50,6 +50,7 @@ pub enum Action {
     AsIcons,
     AsColumns,
     ShowHidden,
+    KeepFoldersFirst,
     CalcSize,
     AutoSizes,
     SyncBrowsing,
@@ -88,7 +89,7 @@ const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers { alt: false, ctrl: false, shift: true, mac_cmd: false, command: false };
 
 impl Action {
-    pub const ALL: [Action; 65] = [
+    pub const ALL: [Action; 66] = [
         Action::NewTab,
         Action::ReopenTab,
         Action::CloseTab,
@@ -130,6 +131,7 @@ impl Action {
         Action::AsIcons,
         Action::AsColumns,
         Action::ShowHidden,
+        Action::KeepFoldersFirst,
         Action::CalcSize,
         Action::AutoSizes,
         Action::SyncBrowsing,
@@ -200,6 +202,7 @@ impl Action {
             AsIcons => "as Icons",
             AsColumns => "as Columns",
             ShowHidden => "Show Hidden Files",
+            KeepFoldersFirst => "Keep Folders on Top",
             CalcSize => "Calculate Folder Size",
             AutoSizes => "Always Calculate Folder Sizes",
             SyncBrowsing => "Mirror Browsing",
@@ -289,7 +292,7 @@ impl Action {
             AddToFavorites => &[(CMD_CTRL, Key::T)],
             SaveWorkspace => &[(CMD_ALT, Key::W)],
             Settings => &[(CMD, Key::Comma)],
-            PinTab | MakeSymlink | AutoSizes | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar => &[],
+            PinTab | MakeSymlink | AutoSizes | KeepFoldersFirst | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar => &[],
         }
     }
 

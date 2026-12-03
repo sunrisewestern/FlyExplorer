@@ -155,6 +155,18 @@ impl suppaftp::Encoding for NameCodec {
     }
 }
 
+/// Distinct accent colors a person can assign to a saved server (shown on tabs and sidebar rows).
+pub const SERVER_COLORS: [(&str, egui::Color32); 8] = [
+    ("Red", egui::Color32::from_rgb(0xE5, 0x48, 0x4D)),
+    ("Orange", egui::Color32::from_rgb(0xF7, 0x6B, 0x15)),
+    ("Yellow", egui::Color32::from_rgb(0xE5, 0xA0, 0x00)),
+    ("Green", egui::Color32::from_rgb(0x30, 0xA4, 0x6C)),
+    ("Teal", egui::Color32::from_rgb(0x12, 0xA5, 0x94)),
+    ("Blue", egui::Color32::from_rgb(0x0A, 0x84, 0xFF)),
+    ("Purple", egui::Color32::from_rgb(0x8E, 0x4E, 0xC6)),
+    ("Pink", egui::Color32::from_rgb(0xE9, 0x3D, 0x82)),
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Favorite {
     pub id: u64,
@@ -178,6 +190,9 @@ pub struct Favorite {
     /// Text encoding of file names (FTP and SFTP); empty means UTF-8.
     #[serde(default)]
     pub encoding: String,
+    /// Optional color name (from SERVER_COLORS) or "#RRGGBB" hex for tabs and sidebar.
+    #[serde(default)]
+    pub color: Option<String>,
     /// The password lives in the macOS Keychain, never in the file.
     #[serde(skip)]
     pub password: String,
@@ -202,8 +217,27 @@ impl Favorite {
             group: String::new(),
             shortcut: 0,
             encoding: String::new(),
+            color: None,
             password: String::new(),
         }
+    }
+
+    pub fn accent_color(&self) -> Option<egui::Color32> {
+        let raw = self.color.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some((_, col)) = SERVER_COLORS.iter().find(|(n, _)| n.eq_ignore_ascii_case(raw)) {
+            return Some(*col);
+        }
+        let hex = raw.strip_prefix('#').unwrap_or(raw);
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(egui::Color32::from_rgb(r, g, b));
+        }
+        None
     }
 
     pub fn display_name(&self) -> String {
@@ -331,5 +365,17 @@ mod tests {
         for (label, _) in ENCODINGS {
             assert!(label.is_empty() || encoding_rs::Encoding::for_label(label.as_bytes()).is_some(), "{label}");
         }
+    }
+
+    #[test]
+    fn server_accent_colors() {
+        let mut f = Favorite::new();
+        assert_eq!(f.accent_color(), None);
+        f.color = Some("teal".into());
+        assert_eq!(f.accent_color(), Some(egui::Color32::from_rgb(0x12, 0xA5, 0x94)));
+        f.color = Some("#112233".into());
+        assert_eq!(f.accent_color(), Some(egui::Color32::from_rgb(0x11, 0x22, 0x33)));
+        f.color = Some("invalid".into());
+        assert_eq!(f.accent_color(), None);
     }
 }

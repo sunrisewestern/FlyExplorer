@@ -1,15 +1,15 @@
 //! Dialog windows: Connect to Server, New Folder/File, Rename, Delete, name clashes, Go to
 //! Folder, Quick Open, Find, Get Info, Sync, Multi-Rename, Quick Select, Settings, workspaces.
 
-use crate::app::{resolve_path, App, Dialog, QoTarget};
-use crate::favorites::{self, Protocol, ENCODINGS};
+use crate::app::{resolve_path, App, Dialog, QoTarget, ToolbarDrag};
+use crate::favorites::{self, Protocol, ENCODINGS, SERVER_COLORS};
 use crate::jobs::{lock, Msg, Op};
 use crate::rename::{Case, NumPos};
 use crate::settings::{Policy, Workspace};
 use crate::sync::What;
 use crate::ui::{display_path, human_date, human_size, ACCENT, TEXT, TEXT_DIM};
 use crate::vfs;
-use egui::{Align2, Color32, Key, Modifiers, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -173,6 +173,27 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             }
                         });
                         ui.end_row();
+                        ui.label("Color");
+                        ui.horizontal(|ui| {
+                            let none_sel = fav.color.is_none();
+                            if ui.selectable_label(none_sel, "None").clicked() {
+                                fav.color = None;
+                            }
+                            for (cname, col) in SERVER_COLORS {
+                                let selected = fav.color.as_deref().map(|c| c.eq_ignore_ascii_case(cname)).unwrap_or(false);
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                ui.painter().circle_filled(r.center(), 6.5, col);
+                                if selected {
+                                    ui.painter().circle_stroke(r.center(), 8.5, Stroke::new(1.5, TEXT));
+                                } else if resp.hovered() {
+                                    ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.0, TEXT_DIM));
+                                }
+                                if resp.on_hover_text(cname).clicked() {
+                                    fav.color = Some(cname.to_string());
+                                }
+                            }
+                        });
+                        ui.end_row();
                     }
                 });
                 let tip = match fav.protocol {
@@ -236,6 +257,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             if let Some(old) = app.favorites.iter_mut().find(|x| x.id == id) {
                                 favorites::forget_password(old);
                                 *old = f.clone();
+                            }
+                            for side in &mut app.panes.sides {
+                                for t in &mut side.tabs {
+                                    if let Some(s) = &mut t.server {
+                                        if s.id == id {
+                                            s.color = f.color.clone();
+                                            s.name = f.name.clone();
+                                        }
+                                    }
+                                }
                             }
                         }
                         None => {
@@ -449,56 +480,150 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = false;
             }
         }
-        Dialog::CustomizeToolbar { items } => {
+        Dialog::CustomizeToolbar { items, drag } => {
             let mut done = false;
-            window("Customize Toolbar").min_width(420.0).show(ctx, |ui| {
-                note(ui, "The toolbar shows these buttons, left to right. Order them with the arrows, add more below. A space starts a new group of buttons.");
-                ui.add_space(4.0);
-                let mut swap: Option<(usize, usize)> = None;
-                let mut remove: Option<usize> = None;
-                egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
-                    egui::Grid::new("toolbar-items").num_columns(3).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-                        let n = items.len();
-                        for (i, id) in items.iter().enumerate() {
-                            let title = crate::ui::tool_title(id);
-                            ui.label(title);
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(i > 0, egui::Button::new("↑").small()).clicked() {
-                                    swap = Some((i, i - 1));
-                                }
-                                if ui.add_enabled(i + 1 < n, egui::Button::new("↓").small()).clicked() {
-                                    swap = Some((i, i + 1));
-                                }
-                            });
-                            if ui.small_button("Remove").clicked() {
-                                remove = Some(i);
+            crate::settings::normalize_toolbar(items);
+
+            // Split items into capsule groups while remembering each item's original index.
+            let mut groups: Vec<(usize, Vec<(usize, String)>)> = Vec::new();
+            for (idx, id) in items.iter().enumerate() {
+                if id == "space" {
+                    if groups.last().map(|(_, g)| !g.is_empty()).unwrap_or(false) {
+                        groups.push((idx + 1, Vec::new()));
+                    }
+                } else {
+                    if groups.is_empty() {
+                        groups.push((idx, Vec::new()));
+                    }
+                    groups.last_mut().unwrap().1.push((idx, id.clone()));
+                }
+            }
+            groups.retain(|(_, g)| !g.is_empty());
+
+            let palette: Vec<(&'static str, &'static str)> = crate::ui::TOOL_ITEMS
+                .iter()
+                .copied()
+                .filter(|(id, _)| *id == "space" || !items.iter().any(|x| x == id))
+                .collect();
+
+            let mut preview_rect = Rect::NOTHING;
+            let mut item_rects: Vec<(Rect, usize)> = Vec::new();
+            let mut gap_slots: Vec<(Rect, usize)> = Vec::new();
+            let mut add_id: Option<String> = None;
+
+            window("Customize Toolbar").min_width(680.0).show(ctx, |ui| {
+                note(ui, "Drag buttons in the preview to reorder, drop between capsules to start a new group, or drag out to remove. Click or drag items below to add them.");
+                ui.add_space(6.0);
+
+                // ---- Live Toolbar Preview
+                let preview_frame = egui::Frame::new()
+                    .fill(Color32::from_rgb(0xF0, 0xF1, 0xF5))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0xD6, 0xD7, 0xDC)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(10, 8));
+                let resp_frame = preview_frame.show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        // Fixed Back / Forward preview capsule
+                        crate::ui::capsule_glass(ui, 2, 28.0, true, |ui| {
+                            for ic in [crate::ui::Ic::Back, crate::ui::Ic::Forward] {
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 30.0), Sense::hover());
+                                crate::ui::paint_ic(ui.painter(), r.center(), ic, TEXT_DIM);
+                                resp.on_hover_text("Back / Forward (always shown)");
                             }
-                            ui.end_row();
+                        });
+                        ui.label(egui::RichText::new("Documents").size(13.5).color(TEXT));
+                        ui.add_space(6.0);
+
+                        let dragging = drag.is_some();
+                        let gap_w = if dragging { 22.0 } else { 8.0 };
+
+                        if groups.is_empty() {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(140.0, 34.0), Sense::hover());
+                            ui.painter().rect_stroke(r, CornerRadius::same(17), Stroke::new(1.0, TEXT_DIM), StrokeKind::Inside);
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop items here", FontId::proportional(11.5), TEXT_DIM);
+                            gap_slots.push((r, 0));
+                        } else {
+                            let first_at = groups[0].0;
+                            let (gr0, _) = ui.allocate_exact_size(Vec2::new(gap_w, 34.0), Sense::hover());
+                            gap_slots.push((gr0, first_at));
+
+                            for (gi, (_, grp)) in groups.iter().enumerate() {
+                                let btn_count: usize = grp.iter().map(|(_, id)| crate::ui::tool_preview_icons(id).len().max(1)).sum();
+                                crate::ui::capsule_glass(ui, btn_count, 32.0, true, |ui| {
+                                    for (orig_idx, id) in grp {
+                                        let icons = crate::ui::tool_preview_icons(id);
+                                        let w = icons.len().max(1) as f32 * 32.0;
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click_and_drag());
+                                        let is_dragged = *drag == Some(ToolbarDrag::Bar(*orig_idx));
+                                        if is_dragged {
+                                            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(7), ACCENT.gamma_multiply(0.18));
+                                        } else if resp.hovered() {
+                                            ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(7), Color32::from_rgba_unmultiplied(0xE0, 0xE2, 0xE8, 200));
+                                        }
+                                        for (k, ic) in icons.iter().enumerate() {
+                                            let c = Pos2::new(r.left() + 16.0 + k as f32 * 32.0, r.center().y);
+                                            crate::ui::paint_ic(ui.painter(), c, *ic, if is_dragged { TEXT_DIM } else { TEXT });
+                                        }
+                                        if resp.drag_started() {
+                                            *drag = Some(ToolbarDrag::Bar(*orig_idx));
+                                        }
+                                        let tip = format!("{} (drag to move, drag out to remove)", crate::ui::tool_title(id));
+                                        resp.on_hover_text(tip);
+                                        item_rects.push((r, *orig_idx));
+                                    }
+                                });
+                                let after_at = if gi + 1 < groups.len() { groups[gi + 1].0 } else { items.len() };
+                                let (gr, _) = ui.allocate_exact_size(Vec2::new(gap_w, 34.0), Sense::hover());
+                                gap_slots.push((gr, after_at));
+                            }
                         }
+
+                        // Fixed Filter preview pill
+                        let (fr, _) = ui.allocate_exact_size(Vec2::new(82.0, 28.0), Sense::hover());
+                        ui.painter().rect(fr, CornerRadius::same(14), Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0xDC, 0xDC, 0xE0)), StrokeKind::Inside);
+                        ui.painter().text(Pos2::new(fr.left() + 12.0, fr.center().y), Align2::LEFT_CENTER, "🔍 Filter", FontId::proportional(11.5), TEXT_DIM);
                     });
                 });
-                if let Some((x, y)) = swap {
-                    items.swap(x, y);
-                }
-                if let Some(i) = remove {
-                    items.remove(i);
-                }
-                ui.separator();
-                ui.label(egui::RichText::new("Add").strong());
+                preview_rect = resp_frame.response.rect;
+
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Available Items (click or drag to toolbar)").strong());
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    for (id, title) in crate::ui::TOOL_ITEMS {
-                        if id != "space" && items.iter().any(|x| x == id) {
-                            continue;
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (pi, (id, title)) in palette.iter().enumerate() {
+                        let label = if *id == "space" { "| Group Divider" } else { *title };
+                        let icons = crate::ui::tool_preview_icons(id);
+                        let icon_w = if *id == "space" { 14.0 } else { icons.len().max(1) as f32 * 22.0 };
+                        let font = FontId::proportional(12.0);
+                        let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_w + text_w + 18.0, 28.0), Sense::click_and_drag());
+                        let fill = if resp.hovered() { Color32::from_rgb(0xEB, 0xED, 0xF2) } else { Color32::WHITE };
+                        ui.painter().rect(r, CornerRadius::same(7), fill, Stroke::new(1.0, Color32::from_rgb(0xD8, 0xDA, 0xE0)), StrokeKind::Inside);
+                        if *id == "space" {
+                            let x = r.left() + 12.0;
+                            ui.painter().line_segment([Pos2::new(x, r.top() + 6.0), Pos2::new(x, r.bottom() - 6.0)], Stroke::new(2.0, ACCENT));
+                        } else {
+                            for (k, ic) in icons.iter().enumerate() {
+                                let c = Pos2::new(r.left() + 14.0 + k as f32 * 20.0, r.center().y);
+                                crate::ui::paint_ic(ui.painter(), c, *ic, TEXT);
+                            }
                         }
-                        if ui.button(format!("+ {title}")).clicked() {
-                            items.push(id.to_string());
+                        ui.painter().text(Pos2::new(r.left() + icon_w + 8.0, r.center().y), Align2::LEFT_CENTER, label, font, TEXT);
+                        if resp.drag_started() {
+                            *drag = Some(ToolbarDrag::Palette(pi));
+                        } else if resp.clicked() {
+                            add_id = Some((*id).to_string());
                         }
                     }
                 });
-                ui.add_space(6.0);
+
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Reset to Default").clicked() {
                         *items = crate::settings::default_toolbar();
+                        *drag = None;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(primary("Done")).clicked() {
@@ -510,10 +635,119 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
                 });
             });
+
+            if let Some(id) = add_id {
+                if id != "space" || !items.is_empty() {
+                    items.push(id);
+                    crate::settings::normalize_toolbar(items);
+                }
+            }
+
+            // ---- Interactive drag feedback & drop commit
+            if let Some(active_drag) = *drag {
+                let dragged_id: Option<String> = match active_drag {
+                    ToolbarDrag::Bar(i) => items.get(i).cloned(),
+                    ToolbarDrag::Palette(pi) => palette.get(pi).map(|(id, _)| (*id).to_string()),
+                };
+                if let Some(did) = dragged_id {
+                    let is_space = did == "space";
+                    let ptr = ctx.pointer_latest_pos();
+                    enum Target {
+                        Into { insert_at: usize, line_x: f32, y0: f32, y1: f32 },
+                        NewGroup { insert_at: usize, rect: Rect },
+                        Remove,
+                    }
+                    let target = ptr.and_then(|pt| {
+                        if !is_space {
+                            if let Some((r, at)) = gap_slots.iter().find(|(r, _)| r.expand2(Vec2::new(4.0, 6.0)).contains(pt)) {
+                                return Some(Target::NewGroup { insert_at: *at, rect: *r });
+                            }
+                        }
+                        if let Some((r, idx)) = item_rects.iter().find(|(r, _)| r.expand2(Vec2::new(2.0, 6.0)).contains(pt)) {
+                            let right_half = pt.x >= r.center().x;
+                            let insert_at = if right_half { idx + 1 } else { *idx };
+                            let line_x = if right_half { r.right() } else { r.left() };
+                            return Some(Target::Into { insert_at, line_x, y0: r.top() + 2.0, y1: r.bottom() - 2.0 });
+                        }
+                        if preview_rect.contains(pt) && !is_space {
+                            if let Some((r, at)) = gap_slots.last() {
+                                return Some(Target::NewGroup { insert_at: *at, rect: *r });
+                            }
+                        }
+                        if matches!(active_drag, ToolbarDrag::Bar(_)) && !preview_rect.expand(12.0).contains(pt) {
+                            return Some(Target::Remove);
+                        }
+                        None
+                    });
+
+                    let released = ctx.input(|i| i.pointer.any_released() || !i.pointer.primary_down());
+                    if released {
+                        match (active_drag, target) {
+                            (ToolbarDrag::Bar(from), Some(Target::Remove)) if from < items.len() => {
+                                items.remove(from);
+                            }
+                            (ToolbarDrag::Bar(from), Some(Target::Into { insert_at, .. })) if from < items.len() => {
+                                let moved = items.remove(from);
+                                let at = if from < insert_at { insert_at - 1 } else { insert_at };
+                                items.insert(at.min(items.len()), moved);
+                            }
+                            (ToolbarDrag::Bar(from), Some(Target::NewGroup { insert_at, .. })) if from < items.len() => {
+                                let moved = items.remove(from);
+                                let at = (if from < insert_at { insert_at - 1 } else { insert_at }).min(items.len());
+                                items.insert(at, "space".into());
+                                items.insert(at + 1, moved);
+                                items.insert(at + 2, "space".into());
+                            }
+                            (ToolbarDrag::Palette(_), Some(Target::Into { insert_at, .. })) => {
+                                items.insert(insert_at.min(items.len()), did);
+                            }
+                            (ToolbarDrag::Palette(_), Some(Target::NewGroup { insert_at, .. })) => {
+                                let at = insert_at.min(items.len());
+                                items.insert(at, "space".into());
+                                items.insert(at + 1, did);
+                                items.insert(at + 2, "space".into());
+                            }
+                            _ => {}
+                        }
+                        crate::settings::normalize_toolbar(items);
+                        *drag = None;
+                    } else if let Some(pt) = ptr {
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tb-drag-overlay")));
+                        match &target {
+                            Some(Target::Into { line_x, y0, y1, .. }) => {
+                                painter.line_segment([Pos2::new(*line_x, *y0), Pos2::new(*line_x, *y1)], Stroke::new(2.5, ACCENT));
+                            }
+                            Some(Target::NewGroup { rect, .. }) => {
+                                painter.rect(*rect, CornerRadius::same(11), ACCENT.gamma_multiply(0.18), Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                                painter.text(rect.center(), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), ACCENT);
+                            }
+                            _ => {}
+                        }
+                        let ghost_label = if matches!(target, Some(Target::Remove)) {
+                            format!("Remove {}", crate::ui::tool_title(&did))
+                        } else if did == "space" {
+                            "Group Divider".into()
+                        } else {
+                            crate::ui::tool_title(&did)
+                        };
+                        let bg = if matches!(target, Some(Target::Remove)) { RED } else { ACCENT };
+                        let galley = painter.layout_no_wrap(ghost_label, FontId::proportional(12.0), Color32::WHITE);
+                        let gr = Rect::from_min_size(pt + Vec2::new(12.0, 10.0), galley.size() + Vec2::new(16.0, 8.0));
+                        painter.rect_filled(gr, CornerRadius::same(6), bg.gamma_multiply(0.92));
+                        painter.galley(gr.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        ctx.request_repaint();
+                    }
+                } else {
+                    *drag = None;
+                }
+            }
+
             if esc {
                 keep = false;
             }
             if done && keep {
+                crate::settings::normalize_toolbar(items);
                 app.settings.toolbar = items.clone();
                 app.settings_changed();
                 keep = false;
@@ -1329,7 +1563,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.separator();
                     ui.label(egui::RichText::new("Browsing").strong());
                     ui.checkbox(&mut app.settings.show_hidden, "Show hidden files");
+                    if ui.checkbox(&mut app.settings.folders_first, "Keep folders on top when sorting").changed() {
+                        app.resort_all();
+                    }
                     ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
+                    ui.checkbox(&mut app.settings.reopen_last_tabs, "Reopen tabs from last session on launch");
+                    if ui.checkbox(&mut app.settings.liquid_glass, "Liquid Glass translucency (macOS)").changed() {
+                        app.sync_liquid_glass();
+                    }
                     ui.separator();
                     ui.label(egui::RichText::new("Terminal").strong());
                     egui::Grid::new("settings-term").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
