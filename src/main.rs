@@ -7,9 +7,13 @@ mod favorites;
 mod ftp;
 mod jobs;
 mod mac;
+mod menu;
 mod rename;
+mod rsync;
 mod settings;
 mod sftp;
+mod sidebar;
+mod sshconfig;
 mod smb;
 mod sync;
 mod ui;
@@ -35,7 +39,11 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("FlyExplorer")
         .with_inner_size([1240.0, 760.0])
-        .with_min_inner_size([820.0, 480.0]);
+        .with_min_inner_size([820.0, 480.0])
+        // Finder's look: the toolbar sits in the title bar, beside the window buttons
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false);
     if screenshot.is_some() {
         // don't take focus from whatever the person is doing
         viewport = viewport.with_active(false);

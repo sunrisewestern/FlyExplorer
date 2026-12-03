@@ -38,9 +38,22 @@ username, path, key file (publicKeyPath), FTP mode (passive/active), text encodi
 (textEncoding, FTP and SFTP only), plus a group and a ⌃⌘1–⌃⌘9 shortcut (rebuild choices,
 **estimated**). Passwords go to the macOS Keychain, never into the favorites file.
 
-Groups show as folders in the sidebar that open and close (remembered between launches);
-a favorite moves to a group from its context menu or the Edit Favorite dialog. A shortcut
-belongs to one favorite at a time: giving it to another takes it away from the first.
+The sidebar (rebuild, Finder style) is a list of groups kept in `sidebar.json`: Favorites
+(Applications, Desktop, Documents, Downloads, Home to start with), Servers, the person's own
+groups, Workspaces (the saved workspaces, listed by themselves with a green window icon; click
+to open, right-click to update, rename or delete, and "Save Current Tabs…" under them) and
+Locations (the disks, listed by themselves). One click on a row opens it. Groups fold and unfold
+(remembered), and can be added, renamed, removed (Servers, Workspaces and Locations stay) and
+dragged into a new order; nothing can be put into Workspaces or Locations;
+items drag between and within groups. Folders on this Mac and folders on servers can be added
+(Add to Favorites ⌃⌘T, the path bar's menu, or dragging folders onto the sidebar). The sidebar
+can be resized and hidden (⌃⌘S). A shortcut belongs to one favorite at a time: giving it to
+another takes it away from the first.
+
+SFTP favorites can take a host from `~/.ssh/config`: the Connect dialog lists its hosts, and a
+host that is an alias there connects with its HostName, User, Port, IdentityFile and
+ProxyJump/ProxyCommand (`Include` is followed, `Match` blocks are skipped). What the favorite
+sets itself wins.
 
 ## How each protocol is reached
 
@@ -63,36 +76,62 @@ belongs to one favorite at a time: giving it to another takes it away from the f
 
 ## Browsing
 
-- Two panes side by side, each with its own place (this Mac or one server), a tab showing it,
-  a clickable path bar and Name / Size / Date Modified / Kind columns. Sorting by any column,
+- Two panes, side by side or top and bottom (toolbar buttons or the View menu), or a
+  single pane (⌥⌘U); the divider drags (double-click: back to half and half). Each pane has
+  its own place (this Mac or one server), a tab showing it,
+  a path bar under its tabs (right-click a folder for Open in New Tab, Open in Other Pane, Add to
+  Favorites, Copy Path, Open in Terminal; drop files on a folder in it to move or copy them
+  there) and Name / Date Modified / Size / Kind columns whose widths drag at the header's edges
+  (each at least 50 pt, Name at least 140 pt; columns that don't fit are left out, Kind first,
+  then Date). Sorting by any column,
   folders first (**estimated**), hidden files hidden unless turned on.
 - Sizes are decimal (1 KB = 1000 bytes) like Finder (**estimated** for the original).
-- Every command is in the menu bar (File, Edit, View, Go, Favorites, Workspaces) with its
-  shortcut, and in Quick Open (⌘P).
+- Every command is in the macOS menu bar (FlyExplorer, File, Edit, View, Go, Favorites,
+  Workspaces, Window) with its shortcut, and in Quick Open (⌘P). Shortcuts can be changed in
+  Settings → Shortcuts (kept in `settings.json` under `shortcuts`).
+- Back and forward: ⌘[ ⌘], the mouse's back/forward buttons (buttons 4 and 5, read from macOS
+  itself, for the pane under the pointer; one step per press), and a two-finger sideways swipe
+  on the trackpad (right = back, as in Finder).
+- The toolbar's buttons can be chosen and ordered (View → Customize Toolbar…, or right-click
+  the toolbar), kept in `settings.json` under `toolbar`; "space" starts a new group. A window
+  too narrow for all of them leaves out the first groups. Mirror shows a mirrored triangle;
+  Sync to… shows ⇆.
+- While a dialog or a text field has the keyboard, the menu bar's shortcuts step aside, so
+  ⌘A, ⌘C, ⌘V, ⌘X and ⌘Z edit the text.
+- Selecting: click, ⌘-click, ⇧-click, or drag from empty space (or a row's empty part) to draw
+  a selection box; the list scrolls when the box reaches its edge.
+- Dragging items (from their icon or name) onto a folder or the other pane copies them, or
+  moves them on the same disk (⌥ copies, ⌘ moves), like Finder; onto the sidebar adds folders.
+  Right-clicking a file offers Cut, Copy and Paste too; Copy also puts files from this Mac on
+  the macOS pasteboard, and files copied in Finder can be pasted.
 - Keyboard (rebuild choices, **estimated**; the full table is in `src/actions.rs`):
 
   | Area | Keys |
   | --- | --- |
-  | Panes | Tab switch pane, ⌘U swap, ⇧⌘U clone, ⌥⌘O open in other pane, ⇧⌘B sync browsing |
-  | Tabs | ⌘T new, ⌘W close, ⌘1–⌘9 go to tab, ⌃Tab / ⌃⇧Tab (or ⇧⌘] ⇧⌘[) next/previous |
+  | Panes | Tab switch pane, ⌘U swap, ⇧⌘U clone, ⌥⌘O open in other pane (in a new tab), ⇧⌘B Mirror, ⌥⌘U single pane, ⌃⌘S sidebar |
+  | Tabs | ⌘T new, ⌘W close, ⇧⌘W close all, ⇧⌘T reopen closed, ⌘1–⌘9 go to tab, ⌃Tab / ⌃⇧Tab (or ⇧⌘] ⇧⌘[) next/previous |
   | Moving | Enter / ⌘↓ / ⌘O open, Backspace / ⌘↑ up, ⌘[ ⌘] back/forward, ⇧⌘H home, ⇧⌘G go to folder, ⌘R refresh |
   | Views | ⌥⌘1 list, ⌥⌘2 icons, ⌥⌘3 columns, ⇧⌘. hidden files, ⌥⌘L folder sizes |
   | Find | ⌘P Quick Open, ⌘F Find, typing jumps to a name |
   | Files | Space / ⌘Y Quick Look, ⌘I Get Info, ⇧⌘N or F7 new folder, ⌥⌘N new file, ⌘D duplicate, ⌃⌘A make alias, F2 rename, ⇧⌘R or ⇧F2 multi-rename |
   | Delete | ⌘⌫ / Delete / F8 Move to Trash (servers: delete, asks first), ⌥⌘⌫ or ⇧F8 delete now, ⇧⌘⌫ Empty Trash |
-  | Selection | ⌘A all, ⇧⌘I invert, ⌥⌘A Quick Select, ⌥⌘C copy path |
+  | Selection | ⌘A all, ⇧⌘I invert, ⌥⌘A Quick Select, ⌥⌘C copy path, ⌘X / ⌘C / ⌘V cut, copy, paste |
   | Transfers | F5 copy, F6 move, ⇧⌘S Sync to… |
-  | Other | ⌘Z / ⇧⌘Z undo/redo, ⌘K connect, ⌘E disconnect, ⌃⌘1–9 favorites, ⌥⌘T Terminal, ⌥⌘R Reveal in Finder, ⌥⌘W save workspace, ⌘, settings |
+  | Other | ⌘Z / ⇧⌘Z undo/redo, ⌘K connect, ⌘E disconnect, ⌃⌘1–9 favorites, ⌥⌘T terminal (the app set in Settings: Terminal, iTerm, Ghostty, Warp, WezTerm, kitty, Alacritty or another), ⌥⌘R Reveal in Finder, ⌥⌘W save workspace, ⌘, settings |
 
 ## Tabs, views and moving around
 
 - Each pane has its own row of tabs; each tab keeps its own place, connection, history,
   selection and view. Pinned tabs sit first, show only their icon and can't be closed with ⌘W.
-  A pane's last tab can't be closed. A server connection is closed once
-  no tab uses it.
+  Opening something never replaces a tab: Open in Other Pane, a new connection, a server or
+  device from the sidebar opened with ⌘, and Clone Pane all open a new tab. Closing a pane's
+  last tab (or Close All Tabs) leaves the pane empty. Closed tabs (up to 30, rebuild choice)
+  come back with Reopen Closed Tab; a server tab reconnects. A server connection is closed
+  once no tab uses it. Tabs drag to a new place in their row, or onto the other pane's row
+  (or anywhere over the other pane, an empty one too) to move there; pinned tabs stay in front.
 - Views: list (columns, sortable), icons (a grid, file type on the icon) and columns (one
   column per folder level down to the current folder, the last one listing it).
-- Sync Browsing: when the active pane goes into a folder, the other pane goes into the folder
+- Mirror (was “Sync Browsing”): when the active pane goes into a folder, the other pane goes into the folder
   with the same path relative to where both started; if it doesn't exist there the other
   pane stays put (rebuild rule, **estimated**).
 - Go to Folder takes `~` (home, or the server's starting folder), absolute paths and paths
@@ -103,7 +142,10 @@ belongs to one favorite at a time: giving it to another takes it away from the f
 - Calculate Folder Size (⌥⌘L) adds up a folder's contents in the background and shows it in
   the Size column; a setting does it for every folder on this Mac.
 - Workspaces save both panes with all their tabs (place, server favorite, view, pinned) and
-  which pane was active; opening one reconnects server tabs with the Keychain password.
+  which pane was active; opening one reconnects server tabs with the Keychain password. They
+  are listed in the sidebar and the Workspaces menu.
+- Open in Terminal: iTerm gets a new tab in its front window (a new window when it has none
+  open); other terminal apps get a new window.
 
 ## Transfers
 
@@ -113,7 +155,17 @@ belongs to one favorite at a time: giving it to another takes it away from the f
   `ConflictPolicy`, TransfersView `0x1002adbf8`): Ask (default), Replace, Skip, Keep Both
   (the copy gets a free name like “photo 2.jpg”) or Replace if Newer. When asking, the choice
   covers the files inside merged folders too. Copying an item onto itself makes a copy named
-  “name copy”.
+  “name copy”. When the destination's names aren't on screen already (a drop onto a folder
+  row or a path bar crumb), the job reads the folder in the background and stops to ask
+  before changing anything; that question waits until any open dialog is closed. If the
+  destination folder (or, when merging, a folder inside it) can't be read, the job stops with
+  that error and nothing in it is replaced.
+- A folder can't be copied or moved into itself or a folder inside it, and moving an item
+  to the folder it is already in does nothing. This holds within one tab and also between
+  two tabs connected separately to the same server and account (same host, port and user,
+  e.g. two workspace tabs or one favorite opened twice), and between a folder on this Mac and
+  the same folder reached another way (a mounted share in a local tab and in an SMB tab, or a
+  path through a link); all items are checked before anything is changed.
 - Failed transfers are retried (the original's `transfersRetryEnabled` and
   `transfersMaxRetry` settings). Rebuild defaults: on, 3 tries, 3 s apart (**estimated**);
   FTP and SFTP connections are checked and reopened before each retry. Each job has a stop
@@ -123,21 +175,26 @@ belongs to one favorite at a time: giving it to another takes it away from the f
   optionally delete what the source lacks. Options: subfolders, hidden files, name filters
   to include and to leave out (`.DS_Store` by default), and a time offset in hours for
   servers whose clocks differ (times within 2 s count as equal, **estimated**). Compare shows
-  the plan first; nothing changes until Sync is pressed.
+  the plan first; nothing changes until Sync is pressed. Between this Mac and an SFTP server
+  it uses rsync when both have it (on by default, a Settings option): rsync runs over `ssh`
+  with the favorite's host (so `~/.ssh/config` applies), signs in with the agent or a key file
+  only, and the job falls back to the file-by-file sync when ssh can't sign in that way or the
+  server has no rsync.
 - Progress shows bytes done of total and the current file in the bottom bar.
 - Move within this Mac is a rename; elsewhere it is copy then delete.
 - On this Mac and mounted shares, Delete moves items to the Trash (NSFileManager
   `trashItemAtURL`), with no question; it can be undone. Delete Now and deleting on
   servers (no Trash there) are permanent and ask first. Empty Trash asks first and goes
   through Finder.
-- Files dropped from Finder onto the window are copied into the active pane.
+- Files dropped from Finder onto the window are copied into the pane under the pointer.
 - Opening a remote file downloads it to a temporary folder and opens it in its usual app.
 
 ## File tools
 
 - Quick Look is macOS's own (`qlmanage -p`); remote files are downloaded to a temporary folder
   first.
-- Get Info shows kind, size, place, link target, dates, permissions (owner/group/everyone ×
+- Get Info on this Mac and mounted shares opens Finder's own Info window (Finder asks once
+  for permission to be controlled). Permissions… (⌥⌘I), and Get Info on servers, shows kind, size, place, link target, dates, permissions (owner/group/everyone ×
   read/write/execute, or a number like 644) and owner/group. Changing them works on this
   Mac (chmod/chown), over SFTP (setstat; owner and group are numeric IDs there) and over FTP
   with `SITE CHMOD` (owner can't be changed over FTP). Several items can be changed at once.

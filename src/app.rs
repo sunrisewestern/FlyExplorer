@@ -64,6 +64,13 @@ pub struct Pane {
     pub grid_cols: usize,
     /// A listing started by sync browsing: failing quietly is fine.
     pub quiet_seq: Option<u64>,
+    /// Stands in for "no tabs": the pane shows an empty panel.
+    pub blank: bool,
+    /// A new tab waiting for its server: closed again if connecting fails.
+    pub placeholder: bool,
+    /// The password this tab connected with (kept in memory only), so the server can be
+    /// added to Favorites later.
+    pub secret: String,
 }
 
 pub fn local_conn() -> Conn {
@@ -105,7 +112,18 @@ impl Pane {
             cols_pending: HashSet::new(),
             grid_cols: 1,
             quiet_seq: None,
+            blank: false,
+            placeholder: false,
+            secret: String::new(),
         }
+    }
+
+    /// An empty panel (all its tabs closed).
+    pub fn blank() -> Self {
+        let mut p = Pane::local(home_path());
+        p.blank = true;
+        p.title = "No Tabs".into();
+        p
     }
 
     /// A new tab showing the same place and folder (sharing the connection).
@@ -119,6 +137,7 @@ impl Pane {
         p.view = self.view;
         p.sort = self.sort;
         p.asc = self.asc;
+        p.secret = self.secret.clone();
         p
     }
 
@@ -183,6 +202,9 @@ impl Pane {
     }
 
     pub fn tab_name(&self) -> String {
+        if self.blank {
+            return "No Tabs".into();
+        }
         if self.is_remote() {
             let leaf = vfs::file_name(&self.path);
             if leaf.is_empty() { self.title.clone() } else { format!("{leaf} — {}", self.title) }
@@ -262,7 +284,7 @@ pub struct Job {
 
 /// How a finished job becomes an undo step.
 enum Record {
-    Transfer { kind: Kind, src: Conn, src_dir: String, dst: Conn, dst_dir: String, dst_local: bool, items: Vec<Item>, label: String },
+    Transfer { kind: Kind, src: Conn, src_dir: String, dst: Conn, dst_dir: String, dst_local: bool, dst_title: String, items: Vec<Item>, label: String },
     Trash { label: String },
     Fixed(UndoEntry),
     /// Running an undo (true) or redo (false) step; it moves to the other list when done.
@@ -274,6 +296,80 @@ pub struct UndoEntry {
     pub label: String,
     pub undo: Vec<Op>,
     pub redo: Vec<Op>,
+}
+
+/// A tab that was closed, for Reopen Closed Tab.
+pub struct ClosedTab {
+    pub side: usize,
+    pub server: Option<Favorite>,
+    pub path: String,
+    pub view: ViewMode,
+    pub pinned: bool,
+}
+
+/// Where copied or moved items go: a folder in some place.
+#[derive(Clone)]
+pub struct Dest {
+    pub conn: Conn,
+    pub dir: String,
+    pub title: String,
+    /// On this Mac (not a server).
+    pub local: bool,
+}
+
+/// Items copied (or cut) with ⌘C / ⌘X, waiting for ⌘V.
+pub struct FileClip {
+    pub conn: Conn,
+    pub dir: String,
+    pub items: Vec<Item>,
+    pub cut: bool,
+    pub local: bool,
+    /// The system clipboard's change count right after copying: when it moves on,
+    /// something else was copied since.
+    pub pb_count: isize,
+}
+
+/// Items being dragged with the mouse.
+pub struct DragItems {
+    pub side: usize,
+    pub conn: Conn,
+    pub dir: String,
+    pub items: Vec<Item>,
+    pub local: bool,
+}
+
+/// Where dragged items can be dropped.
+#[derive(Clone, PartialEq, Debug)]
+pub enum DropTarget {
+    /// Into a folder shown in a pane.
+    Folder { side: usize, path: String },
+    /// Into the folder a pane shows.
+    Pane(usize),
+    /// Into the sidebar, as favorites: group, position.
+    Sidebar { group: usize, index: usize },
+}
+
+/// A rubber-band selection being drawn in a pane, in the list's own coordinates.
+pub struct Marquee {
+    pub side: usize,
+    pub start: egui::Pos2,
+    pub base: BTreeSet<String>,
+}
+
+/// Something being dragged in the sidebar to reorder it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SideDrag {
+    Item { group: usize, index: usize },
+    Group(usize),
+}
+
+/// What a typed-in name is for.
+#[derive(Clone, Debug)]
+pub enum Prompt {
+    NewGroup,
+    RenameGroup(usize),
+    RenameItem(usize, usize),
+    RenameWorkspace(usize),
 }
 
 pub enum QoTarget {
@@ -299,7 +395,11 @@ pub enum Dialog {
     Rename { old: String, name: String },
     ConfirmDelete { items: Vec<Item> },
     ConfirmEmptyTrash,
-    Conflict { kind: Kind, items: Vec<Item>, clashes: Vec<String> },
+    ConfirmRemoveServer { fav: Favorite },
+    ConfirmDeleteWorkspace { index: usize },
+    CustomizeToolbar { items: Vec<String> },
+    Conflict { kind: Kind, items: Vec<Item>, clashes: Vec<String>, src: Conn, src_dir: String, dest: Dest },
+    Prompt { title: String, text: String, purpose: Prompt },
     Message(String),
     GoToFolder { text: String },
     QuickOpen { query: String, sel: usize },
@@ -333,7 +433,7 @@ pub enum Dialog {
     },
     MultiRename { rules: crate::rename::Rules, items: Vec<(String, bool)>, others: HashSet<String> },
     QuickSelect { pattern: String },
-    Settings,
+    Settings { tab: u8, recording: Option<crate::actions::Action>, filter: String },
     SaveWorkspace { name: String },
 }
 
@@ -352,6 +452,8 @@ pub struct App {
     next_job: u64,
     next_token: u64,
     pub dialog: Option<Dialog>,
+    /// Dialogs from finished background work, shown once `dialog` is closed.
+    pub waiting_dialogs: std::collections::VecDeque<Dialog>,
     pub undo: Vec<UndoEntry>,
     pub redo: Vec<UndoEntry>,
     pub devices: Vec<(String, String)>,
@@ -363,6 +465,35 @@ pub struct App {
     pub frames: u64,
     pub shot_done: Arc<AtomicBool>,
     pub shot_sent: bool,
+    pub keymap: crate::actions::Keymap,
+    pub sidebar: crate::sidebar::Sidebar,
+    pub closed: Vec<ClosedTab>,
+    pub clip: Option<FileClip>,
+    pub drag: Option<DragItems>,
+    /// Drop targets drawn this frame (the last one under the pointer wins).
+    pub drop_targets: Vec<(egui::Rect, DropTarget)>,
+    /// The drop target under the pointer in the last frame.
+    pub drop_hover: Option<DropTarget>,
+    /// A tab being dragged: (pane, tab uid).
+    pub tab_drag: Option<(usize, u64)>,
+    /// Tabs drawn this frame: (pane, index, rect), and each pane's tab bar.
+    pub tab_slots: Vec<(usize, usize, egui::Rect)>,
+    pub tab_bars: Vec<(usize, egui::Rect)>,
+    /// The pane under the pointer in the last frame.
+    pub hover_pane: Option<usize>,
+    pub marquee: Option<Marquee>,
+    pub side_drag: Option<SideDrag>,
+    /// Two-finger horizontal swipe so far, per pane, and whether it already went back/forward.
+    pub swipe: [(f32, bool); 2],
+    /// The last command run, to run a shortcut once when both the menu and the keyboard see it.
+    last_fired: Option<(String, Instant)>,
+    /// (system clipboard change count, it holds files)
+    pb_files: std::cell::Cell<(isize, bool)>,
+    pub menu: Option<crate::menu::NativeMenu>,
+}
+
+fn display_dir(p: &str) -> String {
+    crate::ui::display_path(p)
 }
 
 pub fn home_path() -> String {
@@ -396,13 +527,19 @@ pub fn resolve_path(typed: &str, current: &str, home: &str) -> String {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
-        let ctx = cc.egui_ctx.clone();
+        Self::with_ctx(cc.egui_ctx.clone(), screenshot)
+    }
+
+    pub fn with_ctx(ctx: egui::Context, screenshot: Option<PathBuf>) -> Self {
         crate::ui::style(&ctx);
         let (tx, rx) = channel();
         let home = home_path();
         let right = if std::path::Path::new("/Applications").exists() { "/Applications".to_string() } else { home.clone() };
         let mut favorites = favorites::load();
         favorites.sort_by_key(|f| f.id);
+        let settings = Settings::load();
+        let keymap = crate::actions::Keymap::new(&settings.shortcuts);
+        let sidebar = crate::sidebar::Sidebar::load(&favorites, &settings.collapsed_groups);
         let mut app = App {
             panes: Panes {
                 sides: [
@@ -414,7 +551,7 @@ impl App {
             tx,
             rx,
             favorites,
-            settings: Settings::load(),
+            settings,
             settings_dirty: None,
             workspaces: settings::load_workspaces(),
             filter: String::new(),
@@ -423,6 +560,7 @@ impl App {
             next_job: 1,
             next_token: 1,
             dialog: None,
+            waiting_dialogs: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             devices: Vec::new(),
@@ -434,7 +572,28 @@ impl App {
             frames: 0,
             shot_done: Arc::new(AtomicBool::new(false)),
             shot_sent: false,
+            keymap,
+            sidebar,
+            closed: Vec::new(),
+            clip: None,
+            drag: None,
+            drop_targets: Vec::new(),
+            drop_hover: None,
+            tab_drag: None,
+            tab_slots: Vec::new(),
+            tab_bars: Vec::new(),
+            hover_pane: None,
+            marquee: None,
+            side_drag: None,
+            swipe: [(0.0, false); 2],
+            last_fired: None,
+            pb_files: std::cell::Cell::new((-1, false)),
+            menu: None,
         };
+        if app.screenshot.is_none() {
+            crate::mac::watch_navigation(app.ctx.clone());
+        }
+        app.menu = crate::menu::NativeMenu::new(&app);
         app.navigate(0, home, false, None);
         app.navigate(1, right, false, None);
         app
@@ -446,7 +605,38 @@ impl App {
     }
 
     pub fn settings_changed(&mut self) {
+        // screenshot runs leave the person's settings alone
+        if self.screenshot.is_some() {
+            return;
+        }
         self.settings_dirty.get_or_insert_with(Instant::now);
+    }
+
+    /// Runs a command once, even when the menu bar and the keyboard both report its shortcut.
+    pub fn fire(&mut self, action: Action) {
+        if self.once(action.name()) {
+            self.run_action(action);
+        }
+    }
+
+    pub fn once(&mut self, key: String) -> bool {
+        if let Some((k, t)) = &self.last_fired {
+            if *k == key && t.elapsed() < Duration::from_millis(150) {
+                return false;
+            }
+        }
+        self.last_fired = Some((key, Instant::now()));
+        true
+    }
+
+    pub fn shortcut(&self, a: Action) -> String {
+        self.keymap.shortcut(a)
+    }
+
+    pub fn save_sidebar(&mut self) {
+        if self.screenshot.is_none() {
+            self.sidebar.save();
+        }
     }
 
     pub fn show_hidden(&self) -> bool {
@@ -481,6 +671,9 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let Some(p) = self.panes.by_uid(uid) else { return };
+        if p.blank || p.placeholder {
+            return;
+        }
         if push && p.path != path {
             let cur = p.path.clone();
             p.back.push(cur);
@@ -563,12 +756,25 @@ impl App {
         });
     }
 
-    /// Shows a folder on this Mac in a pane, closing a server connection there first.
+    /// Shows a folder on this Mac in a pane: in its tab when that tab is on this Mac, else
+    /// in a new tab (a server tab is never replaced).
     pub fn go_local(&mut self, side: usize, path: String) {
-        if self.panes[side].is_remote() {
-            self.disconnect(side);
+        self.active = side;
+        if self.panes[side].blank {
+            self.panes[side].blank = false;
+            self.navigate(side, path, false, None);
+        } else if self.panes[side].is_remote() || self.panes[side].placeholder {
+            self.open_local_tab(side, path);
+        } else {
+            self.navigate(side, path, true, None);
         }
-        self.navigate(side, path, true, None);
+    }
+
+    pub fn open_local_tab(&mut self, side: usize, path: String) {
+        let mut t = Pane::local(path.clone());
+        t.view = self.panes[side].view;
+        let uid = self.add_tab(side, t);
+        self.navigate_uid(uid, path, false, None, false);
     }
 
     /// Gives a tab a new connection; the old one closes when no other tab uses it.
@@ -606,9 +812,23 @@ impl App {
         self.navigate(side, home, false, None);
     }
 
-    pub fn connect(&mut self, side: usize, fav: Favorite) {
-        let uid = self.panes[side].uid;
-        self.connect_uid(uid, fav, None);
+    /// Connects in a new tab (never in place of an open one). Returns the new tab.
+    pub fn connect(&mut self, side: usize, fav: Favorite) -> u64 {
+        self.connect_new_tab(side, fav, None)
+    }
+
+    pub fn connect_new_tab(&mut self, side: usize, fav: Favorite, goto: Option<String>) -> u64 {
+        let mut p = Pane::local(home_path());
+        p.title = fav.display_name();
+        p.protocol = Some(fav.protocol);
+        let mut server = fav.clone();
+        server.password.clear();
+        p.server = Some(server);
+        p.placeholder = true;
+        p.view = self.panes[side].view;
+        let uid = self.add_tab(side, p);
+        self.connect_uid(uid, fav, goto);
+        uid
     }
 
     pub fn connect_uid(&mut self, uid: u64, fav: Favorite, goto: Option<String>) {
@@ -627,26 +847,157 @@ impl App {
 
     // -------------------------------------------------------------- tabs
 
-    pub fn new_tab(&mut self, side: usize) {
-        let t = self.panes[side].twin();
+    /// Adds a tab after the current one (or in place of the empty panel) and shows it.
+    pub fn add_tab(&mut self, side: usize, pane: Pane) -> u64 {
+        let uid = pane.uid;
         let s = &mut self.panes.sides[side];
-        s.tabs.insert(s.cur + 1, t);
-        s.cur += 1;
-        self.refresh(side);
+        if s.tabs.len() == 1 && s.tabs[0].blank {
+            s.tabs[0] = pane;
+            s.cur = 0;
+        } else {
+            s.tabs.insert(s.cur + 1, pane);
+            s.cur += 1;
+        }
+        self.active = side;
+        uid
     }
 
+    pub fn new_tab(&mut self, side: usize) {
+        let src = &self.panes[side];
+        let t = if src.blank || src.placeholder { Pane::local(home_path()) } else { src.twin() };
+        let (uid, path) = (t.uid, t.path.clone());
+        self.add_tab(side, t);
+        self.navigate_uid(uid, path, false, None, false);
+    }
+
+    fn remember_closed(&mut self, side: usize, p: &Pane) {
+        if p.blank || p.placeholder {
+            return;
+        }
+        self.closed.push(ClosedTab { side, server: p.server.clone(), path: p.path.clone(), view: p.view, pinned: p.pinned });
+        if self.closed.len() > 30 {
+            self.closed.remove(0);
+        }
+    }
+
+    /// Closes a tab; closing the last one leaves an empty panel.
     pub fn close_tab(&mut self, side: usize, index: usize) {
+        self.close_tab_inner(side, index, true);
+    }
+
+    fn close_tab_inner(&mut self, side: usize, index: usize, remember: bool) {
         let s = &mut self.panes.sides[side];
-        if s.tabs.len() <= 1 || index >= s.tabs.len() || s.tabs[index].pinned {
+        if index >= s.tabs.len() || s.tabs[index].blank {
             return;
         }
         let gone = s.tabs.remove(index);
-        if s.cur > index || s.cur >= s.tabs.len() {
+        if s.tabs.is_empty() {
+            s.tabs.push(Pane::blank());
+            s.cur = 0;
+        } else if s.cur > index || s.cur >= s.tabs.len() {
             s.cur = s.cur.saturating_sub(1);
+        }
+        if remember {
+            self.remember_closed(side, &gone);
         }
         gone.size_cancel.store(true, Ordering::Relaxed);
         self.release(gone.conn);
         self.refresh(side);
+    }
+
+    /// Moves a tab to position `at` of pane `to` (counted before the move); a pane left
+    /// without tabs becomes empty.
+    pub fn move_tab(&mut self, from: usize, index: usize, to: usize, at: usize) {
+        if index >= self.panes.sides[from].tabs.len() || self.panes.sides[from].tabs[index].blank {
+            return;
+        }
+        // pinned tabs stay together at the front: a tab lands within its own block
+        let fit = |tabs: &[Pane], pinned: bool, at: usize| {
+            let n = tabs.iter().filter(|t| t.pinned && !t.blank).count();
+            if pinned { at.min(n) } else { at.clamp(n, tabs.len()) }
+        };
+        if from == to {
+            let s = &mut self.panes.sides[from];
+            let t = s.tabs.remove(index);
+            let at = fit(&s.tabs, t.pinned, if index < at { at - 1 } else { at });
+            let was_cur = s.cur == index;
+            s.tabs.insert(at, t);
+            s.cur = at;
+            self.active = to;
+            if !was_cur {
+                self.refresh(to);
+            }
+            return;
+        }
+        let s = &mut self.panes.sides[from];
+        let t = s.tabs.remove(index);
+        if s.tabs.is_empty() {
+            s.tabs.push(Pane::blank());
+            s.cur = 0;
+        } else if s.cur > index || s.cur >= s.tabs.len() {
+            s.cur = s.cur.saturating_sub(1);
+        }
+        let d = &mut self.panes.sides[to];
+        if d.tabs.len() == 1 && d.tabs[0].blank {
+            d.tabs[0] = t;
+            d.cur = 0;
+        } else {
+            let at = fit(&d.tabs, t.pinned, at);
+            d.tabs.insert(at, t);
+            d.cur = at;
+        }
+        self.active = to;
+        self.refresh(from);
+        self.refresh(to);
+    }
+
+    /// Closes every tab of a pane, pinned ones too, leaving an empty panel.
+    pub fn close_all_tabs(&mut self, side: usize) {
+        let old = std::mem::replace(&mut self.panes.sides[side], Side { tabs: vec![Pane::blank()], cur: 0 });
+        for t in old.tabs {
+            self.remember_closed(side, &t);
+            t.size_cancel.store(true, Ordering::Relaxed);
+            self.release(t.conn);
+        }
+    }
+
+    /// Opens the last closed tab again, where it was.
+    pub fn reopen_tab(&mut self) {
+        let Some(c) = self.closed.pop() else { return };
+        let side = c.side.min(1);
+        match c.server {
+            None => {
+                let mut t = Pane::local(c.path.clone());
+                t.view = c.view;
+                t.pinned = c.pinned;
+                let uid = self.add_tab(side, t);
+                self.navigate_uid(uid, c.path, false, None, false);
+            }
+            Some(f) => {
+                // share a connection to the same server when a tab still has one
+                let same = |g: &Favorite| g.protocol == f.protocol && g.host == f.host && g.port == f.port && g.username == f.username;
+                let open = self.panes.all().find(|p| !p.placeholder && p.server.as_ref().map(same).unwrap_or(false)).map(|p| p.twin());
+                match open {
+                    Some(mut t) => {
+                        t.path = c.path.clone();
+                        t.entries.clear();
+                        t.view = c.view;
+                        t.pinned = c.pinned;
+                        let uid = self.add_tab(side, t);
+                        self.navigate_uid(uid, c.path, false, None, false);
+                    }
+                    None => {
+                        let mut f = f.clone();
+                        f.password = favorites::load_password(&f);
+                        let uid = self.connect_new_tab(side, f, Some(c.path));
+                        if let Some(p) = self.panes.by_uid(uid) {
+                            p.view = c.view;
+                            p.pinned = c.pinned;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Pins or unpins a tab; pinned tabs sit first, in the order they were pinned.
@@ -673,17 +1024,19 @@ impl App {
     pub fn close_other_tabs(&mut self, side: usize, keep: usize) {
         let s = &mut self.panes.sides[side];
         let Some(keep_uid) = s.tabs.get(keep).map(|t| t.uid) else { return };
+        let all = std::mem::take(&mut s.tabs);
         let mut gone = Vec::new();
-        s.tabs.retain(|t| {
-            let k = t.uid == keep_uid || t.pinned;
-            if !k {
-                gone.push(t.conn.clone());
+        for t in all {
+            if t.uid == keep_uid || t.pinned {
+                s.tabs.push(t);
+            } else {
+                gone.push(t);
             }
-            k
-        });
+        }
         s.cur = s.tabs.iter().position(|t| t.uid == keep_uid).unwrap_or(0);
-        for c in gone {
-            self.release(c);
+        for t in gone {
+            self.remember_closed(side, &t);
+            self.release(t.conn);
         }
         self.refresh(side);
     }
@@ -711,6 +1064,16 @@ impl App {
         (id, cancel)
     }
 
+    /// Shows a dialog now, or after the one that is open (and those already waiting) (work that ends in the background
+    /// shouldn't throw away what the person is typing).
+    pub fn show_dialog(&mut self, d: Dialog) {
+        if self.dialog.is_none() && self.waiting_dialogs.is_empty() {
+            self.dialog = Some(d);
+        } else {
+            self.waiting_dialogs.push_back(d);
+        }
+    }
+
     fn run(&mut self, title: String, work: Work, quiet: bool, record: Option<Record>, select: Option<(u64, String)>) {
         let (id, cancel) = self.add_job(title, quiet, record, select);
         jobs::spawn(id, work, self.retry(), cancel, self.tx.clone(), self.ctx.clone());
@@ -726,48 +1089,94 @@ impl App {
         if items.len() == 1 { format!("“{}”", items[0].name) } else { format!("{} items", items.len()) }
     }
 
-    pub fn start_transfer(&mut self, kind: Kind, src_side: usize, items: Vec<Item>, policy: Policy) {
+    /// The folder a pane shows, as a place to copy to.
+    pub fn pane_dest(&self, side: usize) -> Dest {
+        let p = &self.panes[side];
+        Dest { conn: p.conn.clone(), dir: p.path.clone(), title: p.title.clone(), local: !p.is_remote() }
+    }
+
+    pub fn start_transfer_to(&mut self, kind: Kind, src: Conn, src_dir: String, items: Vec<Item>, dest: Dest, policy: Policy) {
         if items.is_empty() {
             return;
         }
-        let other = 1 - src_side;
         let what = Self::what(&items);
         let verb = if kind == Kind::Copy { "Copying" } else { "Moving" };
-        let title = format!("{verb} {what} to {}", self.panes[other].title);
-        let (src, dst) = (self.panes[src_side].conn.clone(), self.panes[other].conn.clone());
-        let (src_dir, dst_dir) = (self.panes[src_side].path.clone(), self.panes[other].path.clone());
+        let place = if dest.local { display_dir(&dest.dir) } else { dest.title.clone() };
+        let title = format!("{verb} {what} to {place}");
         let label = format!("{} of {what}", if kind == Kind::Copy { "Copy" } else { "Move" });
-        let dst_local = !self.panes[other].is_remote();
-        let record = Record::Transfer { kind, src: src.clone(), src_dir, dst: dst.clone(), dst_dir: dst_dir.clone(), dst_local, items: items.clone(), label };
-        self.run(title, Work::Transfer { kind, src, dst, dst_dir, items, policy }, false, Some(record), None);
+        let dst = dest.conn.clone();
+        let record = Record::Transfer {
+            kind,
+            src: src.clone(),
+            src_dir,
+            dst: dst.clone(),
+            dst_dir: dest.dir.clone(),
+            dst_local: dest.local,
+            dst_title: dest.title.clone(),
+            items: items.clone(),
+            label,
+        };
+        self.run(title, Work::Transfer { kind, src, dst, dst_dir: dest.dir, items, policy }, false, Some(record), None);
     }
 
-    /// Copy or move the active pane's selection to the other pane, asking first about names
-    /// that exist there when the setting says so.
+    /// Copies or moves items to a folder, asking first about names that exist there when the
+    /// setting says so. `known` lists the destination's names when they are already known;
+    /// otherwise the job reads the folder itself (never this thread, which a slow server or
+    /// a busy connection would freeze) and comes back to ask when names clash.
+    pub fn transfer_items(&mut self, kind: Kind, src: Conn, src_dir: String, src_local: bool, items: Vec<Item>, dest: Dest, known: Option<Vec<String>>) {
+        if items.is_empty() {
+            return;
+        }
+        let same_place = Arc::ptr_eq(&src, &dest.conn) || (src_local && dest.local);
+        let same_folder = same_place && vfs::same_dir(&src_dir, &dest.dir, src_local && dest.local);
+        if same_folder && kind == Kind::Move {
+            return;
+        }
+        // a folder can't go inside itself (two connections to one server are checked by the job)
+        if same_place && items.iter().any(|i| i.is_dir && vfs::is_within(&dest.dir, &i.path, src_local && dest.local)) {
+            self.dialog = Some(Dialog::Message("A folder can't be copied or moved into itself.".into()));
+            return;
+        }
+        let policy = self.settings.policy;
+        if policy == Policy::Ask && !same_folder {
+            // between two connections only the job can tell whether they reach the same
+            // files (two tabs on one server, a share mounted here), so it does the asking
+            let Some(names) = known.filter(|_| same_place) else {
+                self.start_transfer_to(kind, src, src_dir, items, dest, Policy::Ask);
+                return;
+            };
+            let clashes: Vec<String> = items.iter().filter(|i| names.iter().any(|n| *n == i.dst_name())).map(|i| i.name.clone()).collect();
+            if !clashes.is_empty() {
+                self.dialog = Some(Dialog::Conflict { kind, items, clashes, src, src_dir, dest });
+                return;
+            }
+        }
+        self.start_transfer_to(kind, src, src_dir, items, dest, policy);
+    }
+
+    /// Copy or move the active pane's selection to the other pane's folder.
     pub fn transfer(&mut self, kind: Kind) {
         let src = self.active;
         let items = self.panes[src].selected_items();
         if items.is_empty() {
             return;
         }
-        let policy = self.settings.policy;
-        let other = &self.panes[1 - src];
-        let same_folder = Arc::ptr_eq(&other.conn, &self.panes[src].conn) && other.path == self.panes[src].path;
-        let clashes: Vec<String> = items
-            .iter()
-            .filter(|i| other.entries.iter().any(|e| e.name == i.name))
-            .map(|i| i.name.clone())
-            .collect();
-        if policy == Policy::Ask && !clashes.is_empty() && !same_folder {
-            self.dialog = Some(Dialog::Conflict { kind, items, clashes });
-        } else {
-            self.start_transfer(kind, src, items, policy);
+        if self.panes[1 - src].blank {
+            self.dialog = Some(Dialog::Message("The other pane has no tab open. Open one (⌘T there) to copy or move into it.".into()));
+            return;
         }
+        let p = &self.panes[src];
+        let (conn, dir, local) = (p.conn.clone(), p.path.clone(), !p.is_remote());
+        let known = Some(self.panes[1 - src].entries.iter().map(|e| e.name.clone()).collect());
+        let dest = self.pane_dest(1 - src);
+        self.transfer_items(kind, conn, dir, local, items, dest, known);
     }
 
-    /// Files dropped from Finder are copied into the active pane.
-    pub fn upload_dropped(&mut self, files: Vec<PathBuf>) {
-        let side = self.active;
+    /// Files from this Mac (dropped from Finder, or pasted) are copied into a pane's folder.
+    pub fn copy_local_files_to(&mut self, side: usize, files: Vec<PathBuf>, ask: bool) {
+        if self.panes[side].blank {
+            return;
+        }
         let items: Vec<Item> = files
             .into_iter()
             .filter_map(|p| {
@@ -785,15 +1194,247 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let title = format!("Copying {} dropped item(s) to {}", items.len(), self.panes[side].title);
-        let dst = self.panes[side].conn.clone();
-        let dst_dir = self.panes[side].path.clone();
-        let policy = if self.settings.policy == Policy::Ask { Policy::Rename } else { self.settings.policy };
         let src_dir = vfs::parent(&items[0].path).unwrap_or_default();
-        let label = format!("Copy of {}", Self::what(&items));
-        let dst_local = !self.panes[side].is_remote();
-        let record = Record::Transfer { kind: Kind::Copy, src: local_conn(), src_dir, dst: dst.clone(), dst_dir: dst_dir.clone(), dst_local, items: items.clone(), label };
-        self.run(title, Work::Transfer { kind: Kind::Copy, src: local_conn(), dst, dst_dir, items, policy }, false, Some(record), None);
+        let dest = self.pane_dest(side);
+        if ask {
+            let known = Some(self.panes[side].entries.iter().map(|e| e.name.clone()).collect());
+            self.transfer_items(Kind::Copy, local_conn(), src_dir, true, items, dest, known);
+        } else {
+            let policy = if self.settings.policy == Policy::Ask { Policy::Rename } else { self.settings.policy };
+            self.start_transfer_to(Kind::Copy, local_conn(), src_dir, items, dest, policy);
+        }
+    }
+
+    /// Files dropped from Finder are copied into the pane under the pointer (or the active one).
+    pub fn upload_dropped(&mut self, side: usize, files: Vec<PathBuf>) {
+        self.copy_local_files_to(side, files, false);
+    }
+
+    // -------------------------------------------------------------- clipboard
+
+    /// ⌘C / ⌘X: remembers the selection; on this Mac also puts it on the system clipboard,
+    /// so Finder can paste it.
+    pub fn copy_items(&mut self, cut: bool) {
+        let a = self.active;
+        let p = &self.panes[a];
+        let items = p.target_items();
+        if items.is_empty() {
+            return;
+        }
+        let local_paths: Vec<PathBuf> = if p.local_like() {
+            let mut c = lock(&p.conn);
+            items.iter().filter_map(|i| c.local_path(&i.path)).collect()
+        } else {
+            Vec::new()
+        };
+        let pb_count = if local_paths.len() == items.len() { crate::mac::pasteboard_write_files(&local_paths) } else { crate::mac::pasteboard_change_count() };
+        self.clip = Some(FileClip { conn: p.conn.clone(), dir: p.path.clone(), items, cut, local: !p.is_remote(), pb_count });
+    }
+
+    /// Whether ⌘V has something to paste (cheap: the system clipboard is read only when it changed).
+    pub fn can_paste(&self) -> bool {
+        if self.clip.is_some() {
+            return true;
+        }
+        let n = crate::mac::pasteboard_change_count();
+        let (seen, has) = self.pb_files.get();
+        if seen == n {
+            return has;
+        }
+        let has = !crate::mac::pasteboard_read_files().is_empty();
+        self.pb_files.set((n, has));
+        has
+    }
+
+    /// ⌘V: items copied here, or files copied in Finder, go into the pane's folder.
+    pub fn paste(&mut self, side: usize) {
+        if self.panes[side].blank {
+            return;
+        }
+        let ours = self.clip.as_ref().map(|c| c.pb_count == crate::mac::pasteboard_change_count()).unwrap_or(false);
+        if !ours {
+            let files = crate::mac::pasteboard_read_files();
+            if !files.is_empty() {
+                self.clip = None;
+                self.copy_local_files_to(side, files, true);
+                return;
+            }
+        }
+        let Some(c) = self.clip.take() else { return };
+        let kind = if c.cut { Kind::Move } else { Kind::Copy };
+        let known = Some(self.panes[side].entries.iter().map(|e| e.name.clone()).collect());
+        let dest = self.pane_dest(side);
+        let (conn, dir, local, items, cut) = (c.conn.clone(), c.dir.clone(), c.local, c.items.clone(), c.cut);
+        if !cut {
+            self.clip = Some(c);
+        }
+        self.transfer_items(kind, conn, dir, local, items, dest, known);
+    }
+
+    // -------------------------------------------------------------- drag and drop
+
+    /// Starts dragging the selection of a pane (or `name` alone when it isn't selected).
+    pub fn start_drag(&mut self, side: usize, name: &str) {
+        let p = &mut self.panes[side];
+        if !p.selected.contains(name) {
+            p.select_only(name);
+            p.scroll_to_cursor = false;
+        }
+        let items = p.selected_items();
+        if items.is_empty() {
+            return;
+        }
+        self.active = side;
+        self.drag = Some(DragItems { side, conn: p.conn.clone(), dir: p.path.clone(), items, local: !p.is_remote() });
+    }
+
+    /// Drops what is being dragged. Within one disk it moves (⌥ copies); elsewhere it copies (⌘ moves).
+    pub fn finish_drag(&mut self, target: Option<DropTarget>, mods: egui::Modifiers) {
+        let Some(d) = self.drag.take() else { return };
+        let Some(target) = target else { return };
+        let (side, dir) = match &target {
+            DropTarget::Folder { side, path } => (*side, path.clone()),
+            DropTarget::Pane(side) => (*side, self.panes[*side].path.clone()),
+            DropTarget::Sidebar { group, index } => {
+                let items = self.sidebar_items_for(d.side, &d.items);
+                if items.is_empty() {
+                    self.dialog = Some(Dialog::Message("Only folders can be added to the sidebar.".into()));
+                } else {
+                    self.sidebar.insert(*group, *index, items);
+                    self.save_sidebar();
+                }
+                return;
+            }
+        };
+        if self.panes[side].blank {
+            return;
+        }
+        let p = &self.panes[side];
+        let dest = Dest { conn: p.conn.clone(), dir: dir.clone(), title: p.title.clone(), local: !p.is_remote() };
+        let same_place = Arc::ptr_eq(&d.conn, &dest.conn) || (d.local && dest.local);
+        // dropped where they came from: nothing to do (with Option held, Finder makes copies)
+        if same_place && vfs::same_dir(&dir, &d.dir, d.local && dest.local) && !mods.alt {
+            return;
+        }
+        // dropped onto one of the dragged folders itself: cancel
+        if same_place && matches!(target, DropTarget::Folder { .. }) && d.items.iter().any(|i| i.path == dir) {
+            return;
+        }
+        let same_disk = same_place
+            && (!d.local || crate::mac::device_of(std::path::Path::new(&d.dir)) == crate::mac::device_of(std::path::Path::new(&dir)));
+        let kind = if same_disk {
+            if mods.alt { Kind::Copy } else { Kind::Move }
+        } else if mods.command {
+            Kind::Move
+        } else {
+            Kind::Copy
+        };
+        let known = matches!(target, DropTarget::Pane(_)).then(|| p.entries.iter().map(|e| e.name.clone()).collect());
+        self.transfer_items(kind, d.conn, d.dir, d.local, d.items, dest, known);
+    }
+
+    // -------------------------------------------------------------- sidebar
+
+    /// Sidebar entries for folders of a pane (a server is saved as a favorite first).
+    pub fn sidebar_items_for(&mut self, side: usize, items: &[Item]) -> Vec<crate::sidebar::Item> {
+        use crate::sidebar::Item as S;
+        let folders: Vec<&Item> = items.iter().filter(|i| i.is_dir).collect();
+        if folders.is_empty() {
+            return Vec::new();
+        }
+        if !self.panes[side].is_remote() {
+            return folders.iter().map(|i| S::Folder { name: String::new(), path: i.path.clone() }).collect();
+        }
+        let Some(fav) = self.ensure_favorite(side) else { return Vec::new() };
+        folders.iter().map(|i| S::Remote { fav, name: String::new(), path: i.path.clone() }).collect()
+    }
+
+    /// The saved favorite of a server tab, saving the server now if it isn't one.
+    pub fn ensure_favorite(&mut self, side: usize) -> Option<u64> {
+        let p = &self.panes[side];
+        let mut f = p.server.clone()?;
+        if f.id != 0 && self.favorites.iter().any(|x| x.id == f.id) {
+            return Some(f.id);
+        }
+        // an unsaved connection: save it (with the password it used, in the Keychain)
+        if let Some(x) = self.favorites.iter().find(|x| x.protocol == f.protocol && x.host == f.host && x.port == f.port && x.username == f.username) {
+            return Some(x.id);
+        }
+        f.id = self.favorites.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+        f.password = p.secret.clone();
+        let id = f.id;
+        favorites::save_password(&f);
+        f.password.clear();
+        self.favorites.push(f.clone());
+        favorites::save(&self.favorites);
+        for t in self.panes.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+            if let Some(sv) = &mut t.server {
+                if sv.id == 0 && sv.host == f.host && sv.port == f.port && sv.username == f.username && sv.protocol == f.protocol {
+                    sv.id = id;
+                }
+            }
+        }
+        self.sidebar.reconcile(&self.favorites);
+        Some(id)
+    }
+
+    /// Add to Favorites: the selected folders, or the folder shown.
+    pub fn add_to_favorites(&mut self, side: usize, paths: Option<Vec<String>>) {
+        let p = &self.panes[side];
+        let items: Vec<Item> = match paths {
+            Some(list) => list.into_iter().map(|path| Item { name: vfs::file_name(&path), path, is_dir: true, size: None, modified: None, to_name: None }).collect(),
+            None => {
+                let sel: Vec<Item> = p.target_items().into_iter().filter(|i| i.is_dir).collect();
+                if sel.is_empty() { vec![Item { name: vfs::file_name(&p.path), path: p.path.clone(), is_dir: true, size: None, modified: None, to_name: None }] } else { sel }
+            }
+        };
+        let entries = self.sidebar_items_for(side, &items);
+        if entries.is_empty() {
+            return;
+        }
+        let g = self.sidebar.favorites_group();
+        let n = self.sidebar.groups[g].items.len();
+        self.sidebar.groups[g].collapsed = false;
+        self.sidebar.insert(g, n, entries);
+        self.save_sidebar();
+    }
+
+    /// Opens a sidebar entry in a pane (a new tab when `new_tab`, or when it is a server).
+    pub fn open_sidebar_item(&mut self, side: usize, item: &crate::sidebar::Item, new_tab: bool) {
+        use crate::sidebar::Item as S;
+        match item {
+            S::Folder { path, .. } => {
+                if new_tab {
+                    self.open_local_tab(side, path.clone());
+                } else {
+                    self.go_local(side, path.clone());
+                }
+            }
+            S::Server { fav } => {
+                if let Some(f) = self.favorites.iter().find(|f| f.id == *fav).cloned() {
+                    self.connect_favorite(side, f);
+                }
+            }
+            S::Remote { fav, path, .. } => {
+                let here = self.panes[side].server.as_ref().map(|s| s.id == *fav).unwrap_or(false) && !self.panes[side].placeholder;
+                if here && !new_tab {
+                    self.active = side;
+                    self.navigate(side, path.clone(), true, None);
+                    return;
+                }
+                let open = self.panes.all().find(|p| !p.placeholder && p.server.as_ref().map(|s| s.id == *fav).unwrap_or(false)).map(|p| p.twin());
+                if let Some(open) = open {
+                    let mut t = open;
+                    t.path = path.clone();
+                    t.entries.clear();
+                    let uid = self.add_tab(side, t);
+                    self.navigate_uid(uid, path.clone(), false, None, false);
+                } else if let Some(mut f) = self.favorites.iter().find(|f| f.id == *fav).cloned() {
+                    f.password = favorites::load_password(&f);
+                    self.connect_new_tab(side, f, Some(path.clone()));
+                }
+            }
+        }
     }
 
     pub fn trash(&mut self, side: usize, items: Vec<Item>) {
@@ -815,6 +1456,41 @@ impl App {
         let dst = 1 - src_side;
         let title = format!("Syncing {} to {}", crate::ui::display_path(&self.panes[src_side].path), self.panes[dst].tab_name());
         let work = Work::Sync { src: self.panes[src_side].conn.clone(), dst: self.panes[dst].conn.clone(), plan };
+        self.run(title, work, false, None, None);
+    }
+
+    /// rsync can sync these panes: one is on this Mac, the other on an SFTP server.
+    pub fn rsync_possible(&self, src_side: usize) -> bool {
+        let (s, d) = (&self.panes[src_side], &self.panes[1 - src_side]);
+        let sftp = |p: &Pane| p.protocol == Some(Protocol::Sftp) && p.server.is_some();
+        (sftp(s) && !d.is_remote() && !d.blank) || (sftp(d) && !s.is_remote() && !s.blank)
+    }
+
+    /// Syncs with rsync; the job falls back to `plan` (or compares afresh) when it can't.
+    pub fn start_rsync(&mut self, src_side: usize, opts: crate::sync::Options, plan: Option<Vec<crate::sync::Action>>) {
+        let dst = 1 - src_side;
+        let upload = !self.panes[src_side].is_remote();
+        let (local_side, remote_side) = if upload { (src_side, dst) } else { (dst, src_side) };
+        let Some(f) = self.panes[remote_side].server.clone() else { return };
+        let remote = crate::rsync::Remote {
+            host: f.host.trim().to_string(),
+            port: f.port,
+            user: f.username.trim().to_string(),
+            key_path: f.key_path.clone(),
+            dir: self.panes[remote_side].path.clone(),
+        };
+        let title = format!("Syncing {} to {} (rsync)", crate::ui::display_path(&self.panes[src_side].path), self.panes[dst].tab_name());
+        let work = Work::Rsync {
+            src: self.panes[src_side].conn.clone(),
+            dst: self.panes[dst].conn.clone(),
+            src_dir: self.panes[src_side].path.clone(),
+            dst_dir: self.panes[dst].path.clone(),
+            opts,
+            remote,
+            local: self.panes[local_side].path.clone(),
+            upload,
+            plan,
+        };
         self.run(title, work, false, None, None);
     }
 
@@ -855,7 +1531,7 @@ impl App {
                 let redo = output.trashed.iter().map(|(orig, t)| Op::Rename { conn: lc.clone(), from: orig.clone(), to: t.clone() }).collect();
                 Some((UndoEntry { label, undo, redo }, None))
             }
-            Record::Transfer { kind, src, src_dir, dst, dst_dir, dst_local, items, label } => {
+            Record::Transfer { kind, src, src_dir, dst, dst_dir, dst_local, items, label, .. } => {
                 if output.created.is_empty() {
                     return None;
                 }
@@ -924,7 +1600,8 @@ impl App {
                 Msg::JobDone { id, result, output } => self.on_job_done(id, result, output),
                 Msg::Opened { result } => {
                     if let Err(e) = result {
-                        self.dialog = Some(Dialog::Message(format!("Couldn't open the file.\n\n{e}")));
+                        let text = if e.contains("Finder") || e.contains("couldn't be opened") { e } else { format!("Couldn't open the file.\n\n{e}") };
+                        self.show_dialog(Dialog::Message(text));
                     }
                 }
                 Msg::DirSize { uid, dir, name, size } => {
@@ -976,10 +1653,10 @@ impl App {
                 Msg::QuickLook { result } => match result {
                     Ok(files) if !files.is_empty() => match crate::mac::quick_look(&files) {
                         Ok(child) => self.ql = Some(child),
-                        Err(e) => self.dialog = Some(Dialog::Message(format!("Quick Look couldn't start.\n\n{e}"))),
+                        Err(e) => self.show_dialog(Dialog::Message(format!("Quick Look couldn't start.\n\n{e}"))),
                     },
                     Ok(_) => {}
-                    Err(e) => self.dialog = Some(Dialog::Message(format!("Quick Look couldn't get the file.\n\n{e}"))),
+                    Err(e) => self.show_dialog(Dialog::Message(format!("Quick Look couldn't get the file.\n\n{e}"))),
                 },
             }
         }
@@ -1018,6 +1695,9 @@ impl App {
                 let mut server = fav.clone();
                 server.password.clear();
                 let p = self.panes.by_uid(uid).unwrap();
+                p.blank = false;
+                p.placeholder = false;
+                p.secret = fav.password.clone();
                 p.title = title;
                 p.protocol = Some(fav.protocol);
                 p.server = Some(server);
@@ -1036,6 +1716,12 @@ impl App {
             }
             Err(e) => {
                 let mut reset = false;
+                // a tab opened just for this connection goes away again
+                if let Some(side) = self.panes.side_of(uid) {
+                    if let Some(i) = self.panes.sides[side].tabs.iter().position(|t| t.uid == uid && t.placeholder) {
+                        self.close_tab_inner(side, i, false);
+                    }
+                }
                 if let Some(p) = self.panes.by_uid(uid) {
                     p.loading = None;
                     // a workspace tab waiting for its server: fall back to this Mac
@@ -1054,7 +1740,7 @@ impl App {
                     *busy = false;
                     *error = Some(e);
                 } else {
-                    self.dialog = Some(Dialog::Message(format!("Couldn't connect to {title}.\n\n{e}")));
+                    self.show_dialog(Dialog::Message(format!("Couldn't connect to {title}.\n\n{e}")));
                 }
             }
         }
@@ -1066,8 +1752,20 @@ impl App {
         let stopped = self.jobs[pos].cancel.load(Ordering::Relaxed);
         if let Err(e) = &result {
             if !stopped {
-                self.dialog = Some(Dialog::Message(format!("{} stopped.\n\n{e}", self.jobs[pos].title)));
+                self.show_dialog(Dialog::Message(format!("{} stopped.\n\n{e}", self.jobs[pos].title)));
             }
+        }
+        // names exist in the destination and the setting is Ask: nothing was changed; ask now
+        if ok && !output.ask.is_empty() && matches!(self.jobs[pos].record, Some(Record::Transfer { .. })) {
+            let job = self.jobs.remove(pos);
+            if stopped {
+                return;
+            }
+            if let Some(Record::Transfer { kind, src, src_dir, dst, dst_dir, dst_local, dst_title, items, .. }) = job.record {
+                let dest = Dest { conn: dst, dir: dst_dir, title: dst_title, local: dst_local };
+                self.show_dialog(Dialog::Conflict { kind, items, clashes: output.ask, src, src_dir, dest });
+            }
+            return;
         }
         let record = self.jobs[pos].record.take();
         let select = self.jobs[pos].select.take();
@@ -1239,7 +1937,9 @@ impl App {
             let fav_mods = egui::Modifiers { ctrl: true, mac_cmd: true, command: true, ..Default::default() };
             if ctx.input(|inp| crate::actions::pressed_exact(inp, fav_mods, k)) {
                 if let Some(f) = self.favorites.iter().find(|f| f.shortcut as usize == i + 1).cloned() {
-                    self.connect_favorite(a, f);
+                    if self.once(format!("fav:{}", f.id)) {
+                        self.connect_favorite(a, f);
+                    }
                 }
                 return;
             }
@@ -1249,13 +1949,13 @@ impl App {
                 return;
             }
         }
-        if let Some(action) = ctx.input(crate::actions::from_keys) {
+        if let Some(action) = ctx.input(|i| self.keymap.from_keys(i)) {
             // consume Tab so egui doesn't move keyboard focus with it
             ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab);
             });
-            self.run_action(action);
+            self.fire(action);
             return;
         }
         let shown = self.panes[a].visible(self.show_hidden(), &self.filter);
@@ -1399,6 +2099,34 @@ impl App {
         self.dialog = Some(Dialog::Connect { fav, save: editing.is_some(), editing: id, pane: side, busy: false, error: None, target: None });
     }
 
+    /// Get Info: Finder's own window for items on this Mac (and mounted shares), the app's
+    /// panel for items on servers.
+    pub fn get_info(&mut self, side: usize) {
+        let p = &self.panes[side];
+        if !p.local_like() {
+            self.open_info(side);
+            return;
+        }
+        let mut paths: Vec<String> = p.target_items().into_iter().map(|i| i.path).collect();
+        if paths.is_empty() {
+            paths.push(p.path.clone());
+        }
+        let local: Vec<PathBuf> = {
+            let mut c = lock(&p.conn);
+            paths.iter().filter_map(|x| c.local_path(x)).collect()
+        };
+        if local.is_empty() {
+            self.open_info(side);
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = crate::mac::finder_info(&local).map_err(|e| format!("Finder couldn't show the info window. Allow FlyExplorer to control Finder in System Settings → Privacy & Security → Automation.\n\n{e}"));
+            let _ = tx.send(Msg::Opened { result });
+            ctx.request_repaint();
+        });
+    }
+
     pub fn open_info(&mut self, side: usize) {
         let p = &self.panes[side];
         let mut paths: Vec<String> = p.target_items().into_iter().map(|i| i.path).collect();
@@ -1469,27 +2197,18 @@ impl App {
         self.active = 1 - self.active;
     }
 
-    /// Shows the active pane's place and folder in the other pane too.
+    /// Shows the active pane's place and folder in a new tab of the other pane.
     pub fn clone_pane(&mut self) {
         let a = self.active;
         let twin = self.panes[a].twin();
-        let o = 1 - a;
-        let other = &self.panes[o];
-        // don't drop a server connection the other pane is using: open a tab instead
-        let would_drop = other.is_remote() && !Arc::ptr_eq(&other.conn, &twin.conn) && self.panes.all().filter(|p| Arc::ptr_eq(&p.conn, &other.conn)).count() == 1;
-        let s = &mut self.panes.sides[o];
-        if would_drop || s.tabs[s.cur].pinned {
-            s.tabs.insert(s.cur + 1, twin);
-            s.cur += 1;
-        } else {
-            let old = std::mem::replace(&mut s.tabs[s.cur], twin);
-            self.release(old.conn);
-        }
-        self.refresh(o);
+        let (uid, path) = (twin.uid, twin.path.clone());
+        self.add_tab(1 - a, twin);
+        self.navigate_uid(uid, path, false, None, false);
     }
 
-    /// Opens the selected folder (or the folder of the selected file) in the other pane.
-    pub fn open_in_other_pane(&mut self) {
+    /// Opens the selected folder (or the folder of the selected file) in a new tab, in this
+    /// pane or the other one.
+    pub fn open_in_tab(&mut self, other: bool) {
         let a = self.active;
         let p = &self.panes[a];
         let (path, select) = match p.target_items().first() {
@@ -1497,23 +2216,16 @@ impl App {
             Some(it) => (p.path.clone(), Some(it.name.clone())),
             None => (p.path.clone(), None),
         };
-        let conn = p.conn.clone();
-        let (title, protocol, server, home) = (p.title.clone(), p.protocol, p.server.clone(), p.home.clone());
-        let o = 1 - a;
-        if !Arc::ptr_eq(&self.panes[o].conn, &conn) {
-            let uid = self.panes[o].uid;
-            self.set_conn(uid, conn);
-            let q = &mut self.panes[o];
-            q.title = title;
-            q.protocol = protocol;
-            q.server = server;
-            q.home = home;
-            q.back.clear();
-            q.fwd.clear();
-            q.cols.clear();
-        }
-        self.active = o;
-        self.navigate(o, path, true, select);
+        self.open_path_in_tab(a, if other { 1 - a } else { a }, path, select);
+    }
+
+    /// Opens a folder of `from`'s place in a new tab of `to`.
+    pub fn open_path_in_tab(&mut self, from: usize, to: usize, path: String, select: Option<String>) {
+        let mut t = self.panes[from].twin();
+        t.path = path.clone();
+        t.entries.clear();
+        let uid = self.add_tab(to, t);
+        self.navigate_uid(uid, path, false, select, false);
     }
 
     pub fn set_view(&mut self, v: ViewMode) {
@@ -1652,20 +2364,37 @@ impl App {
             Some(it) if it.is_dir => it.path.clone(),
             _ => p.path.clone(),
         };
-        let r = match (p.protocol, &p.server) {
-            (None, _) => crate::mac::open_terminal_at(std::path::Path::new(&dir)),
+        self.open_terminal(a, dir);
+    }
+
+    /// Opens the terminal app in a folder of the pane (an SSH session for SFTP servers).
+    /// The terminal app is driven off the main thread: iTerm's AppleScript can take a while.
+    pub fn open_terminal(&mut self, side: usize, dir: String) {
+        let p = &self.panes[side];
+        let app = self.settings.terminal.clone();
+        let job: Res<Box<dyn FnOnce() -> Res<()> + Send>> = match (p.protocol, &p.server) {
+            (None, _) => Ok(Box::new(move || crate::mac::open_terminal_at(&app, std::path::Path::new(&dir)))),
+            // ssh reads ~/.ssh/config for the host itself, user and port included
             (Some(Protocol::Sftp), Some(f)) => {
-                let user = if f.username.trim().is_empty() { std::env::var("USER").unwrap_or_default() } else { f.username.clone() };
-                crate::mac::open_terminal_ssh(&user, &f.host, f.port, &f.key_path, &dir)
+                let f = f.clone();
+                Ok(Box::new(move || crate::mac::open_terminal_ssh(&app, f.username.trim(), &f.host, f.port, &f.key_path, &dir)))
             }
             (Some(Protocol::Smb), _) => match lock(&p.conn).local_path(&dir) {
-                Some(l) => crate::mac::open_terminal_at(&l),
+                Some(l) => Ok(Box::new(move || crate::mac::open_terminal_at(&app, &l))),
                 None => Err("Open a share first.".into()),
             },
             _ => Err("Terminal can be opened on this Mac, on mounted shares and on SFTP servers.".into()),
         };
-        if let Err(e) = r {
-            self.dialog = Some(Dialog::Message(e));
+        match job {
+            Ok(job) => {
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let result = job().map_err(|e| if e.contains("couldn't be opened") { e } else { format!("The terminal app couldn't be opened.\n\n{e}") });
+                    let _ = tx.send(Msg::Opened { result });
+                    ctx.request_repaint();
+                });
+            }
+            Err(e) => self.dialog = Some(Dialog::Message(e)),
         }
     }
 
@@ -1711,7 +2440,10 @@ impl App {
         let tab = |p: &Pane| WsTab { server: p.server.clone(), path: p.path.clone(), pinned: p.pinned, view: p.view };
         Workspace {
             name,
-            sides: [self.panes.sides[0].tabs.iter().map(tab).collect(), self.panes.sides[1].tabs.iter().map(tab).collect()],
+            sides: [
+                self.panes.sides[0].tabs.iter().filter(|p| !p.blank && !p.placeholder).map(tab).collect(),
+                self.panes.sides[1].tabs.iter().filter(|p| !p.blank && !p.placeholder).map(tab).collect(),
+            ],
             current: [self.panes.sides[0].cur, self.panes.sides[1].cur],
             active: self.active,
         }
@@ -1766,15 +2498,31 @@ impl App {
     pub fn enabled(&self, action: Action) -> bool {
         use Action::*;
         let p = &self.panes[self.active];
+        if p.blank {
+            // an empty panel: only what makes or finds a tab
+            return matches!(
+                action,
+                NewTab | ReopenTab | Connect | Settings | QuickOpen | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
+            ) && match action {
+                ReopenTab => !self.closed.is_empty(),
+                Undo => !self.undo.is_empty(),
+                Redo => !self.redo.is_empty(),
+                _ => true,
+            };
+        }
         let has = !p.selected.is_empty() || p.cursor.is_some();
         let sel = !p.selected.is_empty();
         let local_like = p.local_like();
+        let other_open = !self.panes[1 - self.active].blank;
         match action {
-            CloseTab => self.panes.sides[self.active].tabs.len() > 1 && !p.pinned,
+            CloseTab => !p.pinned,
+            ReopenTab => !self.closed.is_empty(),
             NextTab | PrevTab => self.panes.sides[self.active].tabs.len() > 1,
-            Open | QuickLook | Duplicate | MakeSymlink | Rename | MultiRename | MoveToTrash | DeleteNow | CopyPath => has,
+            Open | QuickLook | Duplicate | MakeSymlink | Rename | MultiRename | MoveToTrash | DeleteNow | CopyPath | Cut | Copy => has,
+            Paste => self.can_paste(),
             MakeAlias => has && local_like,
-            CopyToOther | MoveToOther | SyncTo => sel || action == SyncTo,
+            CopyToOther | MoveToOther => sel && other_open,
+            SyncTo => other_open,
             Disconnect => p.is_remote(),
             Undo => !self.undo.is_empty(),
             Redo => !self.redo.is_empty(),
@@ -1798,7 +2546,38 @@ impl App {
             Action::AutoSizes => Some(self.settings.auto_folder_sizes),
             Action::SyncBrowsing => Some(self.sync_browsing),
             Action::PinTab => Some(p.pinned),
+            Action::SideBySide => Some(self.settings.split == crate::settings::Split::Vertical),
+            Action::TopBottom => Some(self.settings.split == crate::settings::Split::Horizontal),
+            Action::SinglePane => Some(self.settings.single_pane),
             _ => None,
+        }
+    }
+
+    /// A command's title in menus, which can depend on the state (Undo …, Pin/Unpin …).
+    pub fn menu_label(&self, a: Action) -> String {
+        let p = &self.panes[self.active];
+        let n = p.target_items().len();
+        let what = |verb: &str| {
+            let items = p.target_items();
+            match items.len() {
+                0 => verb.to_string(),
+                1 => format!("{verb} “{}”", items[0].name),
+                k => format!("{verb} {k} Items"),
+            }
+        };
+        match a {
+            Action::Undo => self.undo_label(),
+            Action::Redo => self.redo_label(),
+            Action::PinTab if p.pinned => "Unpin Tab".into(),
+            Action::ToggleSidebar => if self.settings.sidebar_hidden { "Show Sidebar".into() } else { "Hide Sidebar".into() },
+            Action::Copy if n > 0 => what("Copy"),
+            Action::Cut if n > 0 => what("Cut"),
+            Action::Paste => match &self.clip {
+                Some(c) if c.items.len() == 1 => format!("{} “{}”", if c.cut { "Move" } else { "Paste" }, c.items[0].name),
+                Some(c) => format!("{} {} Items", if c.cut { "Move" } else { "Paste" }, c.items.len()),
+                None => "Paste".into(),
+            },
+            _ => a.label().to_string(),
         }
     }
 
@@ -1818,6 +2597,28 @@ impl App {
         let a = self.active;
         match action {
             NewTab => self.new_tab(a),
+            ReopenTab => self.reopen_tab(),
+            CloseAllTabs => self.close_all_tabs(a),
+            OpenInNewTab => self.open_in_tab(false),
+            Permissions => self.open_info(a),
+            Cut => self.copy_items(true),
+            Copy => self.copy_items(false),
+            Paste => self.paste(a),
+            AddToFavorites => self.add_to_favorites(a, None),
+            SideBySide | TopBottom => {
+                self.settings.split = if action == SideBySide { crate::settings::Split::Vertical } else { crate::settings::Split::Horizontal };
+                self.settings.single_pane = false;
+                self.settings_changed();
+            }
+            SinglePane => {
+                self.settings.single_pane = !self.settings.single_pane;
+                self.settings_changed();
+            }
+            ToggleSidebar => {
+                self.settings.sidebar_hidden = !self.settings.sidebar_hidden;
+                self.settings_changed();
+            }
+            CustomizeToolbar => self.dialog = Some(Dialog::CustomizeToolbar { items: self.settings.toolbar.clone() }),
             CloseTab => {
                 let cur = self.panes.sides[a].cur;
                 self.close_tab(a, cur);
@@ -1846,7 +2647,7 @@ impl App {
                 }
             }
             QuickLook => self.quick_look(),
-            GetInfo => self.open_info(a),
+            GetInfo => self.get_info(a),
             Duplicate => self.duplicate(a),
             MakeAlias => self.make_links(a, true),
             MakeSymlink => {
@@ -1936,13 +2737,17 @@ impl App {
             Back => self.go_back(a),
             Forward => self.go_forward(a),
             Up => self.go_up(a),
+            Home if self.panes[a].blank => {
+                let h = home_path();
+                self.go_local(a, h);
+            }
             Home => {
                 let home = self.panes[a].home.clone();
                 self.navigate(a, home, true, None);
             }
             GoToFolder => self.dialog = Some(Dialog::GoToFolder { text: String::new() }),
             QuickOpen => self.dialog = Some(Dialog::QuickOpen { query: String::new(), sel: 0 }),
-            OpenInOtherPane => self.open_in_other_pane(),
+            OpenInOtherPane => self.open_in_tab(true),
             SwapPanes => self.swap_panes(),
             ClonePane => self.clone_pane(),
             SwitchPane => self.active = 1 - a,
@@ -1952,7 +2757,7 @@ impl App {
                 let name = format!("Workspace {}", self.workspaces.len() + 1);
                 self.dialog = Some(Dialog::SaveWorkspace { name });
             }
-            Settings => self.dialog = Some(Dialog::Settings),
+            Settings => self.dialog = Some(Dialog::Settings { tab: 0, recording: None, filter: String::new() }),
         }
     }
 
@@ -2070,6 +2875,47 @@ fn local_copies(conn: &Conn, paths: &[String]) -> Res<Vec<PathBuf>> {
     Ok(out)
 }
 
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Where an SFTP favorite really goes, with what ~/.ssh/config says for its host:
+/// HostName, User, Port, IdentityFile, ProxyJump and ProxyCommand. What the favorite itself
+/// sets wins over the config.
+pub fn sftp_target(f: &Favorite) -> crate::sftp::Target {
+    let alias = f.host.trim();
+    let c = crate::sshconfig::resolve(alias);
+    let host = c.hostname.clone().unwrap_or_else(|| alias.to_string());
+    let port = if f.port == 0 || (f.port == 22 && c.port.is_some()) { c.port.unwrap_or(22) } else { f.port };
+    let user = if f.username.trim().is_empty() { c.user.clone().unwrap_or_default() } else { f.username.trim().to_string() };
+    let mut identities = c.identity_files.clone();
+    for d in crate::sshconfig::default_identities() {
+        if !identities.contains(&d) {
+            identities.push(d);
+        }
+    }
+    let hostport = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let proxy = if let Some(j) = &c.proxy_jump {
+        let hops: Vec<&str> = j.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let mut cmd = String::from("exec ssh -o BatchMode=yes");
+        if hops.len() > 1 {
+            cmd += &format!(" -J {}", sh_quote(&hops[..hops.len() - 1].join(",")));
+        }
+        cmd += &format!(" -W {} {}", sh_quote(&hostport), sh_quote(hops.last().copied().unwrap_or_default()));
+        Some(cmd)
+    } else {
+        c.proxy_command.as_ref().map(|pc| {
+            pc.replace("%%", "\u{1}")
+                .replace("%h", &host)
+                .replace("%p", &port.to_string())
+                .replace("%r", &user)
+                .replace("%n", alias)
+                .replace('\u{1}', "%")
+        })
+    };
+    crate::sftp::Target { host, port, user, pass: f.password.clone(), key_path: f.key_path.clone(), identities, proxy }
+}
+
 pub fn open_connection(f: &Favorite) -> Res<(Box<dyn Vfs>, String)> {
     let host = f.host.trim();
     if host.is_empty() {
@@ -2079,7 +2925,7 @@ pub fn open_connection(f: &Favorite) -> Res<(Box<dyn Vfs>, String)> {
     let mut v: Box<dyn Vfs> = match f.protocol {
         Protocol::Ftp => Box::new(crate::ftp::FtpVfs::connect(host, port, &f.username, &f.password, false, f.ftp_passive, &f.encoding)?),
         Protocol::FtpTls => Box::new(crate::ftp::FtpVfs::connect(host, port, &f.username, &f.password, true, f.ftp_passive, &f.encoding)?),
-        Protocol::Sftp => Box::new(crate::sftp::SftpVfs::connect(host, port, &f.username, &f.password, &f.key_path, &f.encoding)?),
+        Protocol::Sftp => Box::new(crate::sftp::SftpVfs::connect(&sftp_target(f), &f.encoding)?),
         Protocol::Webdav => Box::new(crate::webdav::WebDavVfs::connect(host, port, &f.username, &f.password, &f.path, false)?),
         Protocol::Webdavs => Box::new(crate::webdav::WebDavVfs::connect(host, port, &f.username, &f.password, &f.path, true)?),
         Protocol::Smb => Box::new(crate::smb::SmbVfs::connect(host, port, &f.username, &f.password, &f.path)?),

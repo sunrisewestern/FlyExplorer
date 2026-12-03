@@ -249,6 +249,9 @@ impl Vfs for SmbVfs {
     fn kind(&self) -> &'static str {
         "SMB"
     }
+    fn place(&self) -> Option<String> {
+        Some(crate::vfs::place_id(&self.user, &self.host, self.port))
+    }
     fn home(&mut self) -> Res<String> {
         Ok(self.start.clone())
     }

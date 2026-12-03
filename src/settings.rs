@@ -40,6 +40,20 @@ pub enum ViewMode {
     Columns,
 }
 
+/// How the two panes share the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Split {
+    /// Left and right.
+    #[default]
+    Vertical,
+    /// Top and bottom.
+    Horizontal,
+}
+
+/// Terminal apps "Open in Terminal" can use; anything else is opened by its app name.
+pub const TERMINALS: [&str; 7] = ["Terminal", "iTerm", "Ghostty", "Warp", "WezTerm", "kitty", "Alacritty"];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -52,8 +66,30 @@ pub struct Settings {
     pub auto_folder_sizes: bool,
     /// Recently visited folders on this Mac, newest first (for Quick Open).
     pub recent: Vec<String>,
-    /// Favorite groups folded away in the sidebar.
+    /// Favorite groups folded away in the sidebar (before the sidebar had its own file).
     pub collapsed_groups: Vec<String>,
+    pub split: Split,
+    /// Show only the active pane.
+    pub single_pane: bool,
+    /// Share of the window the first pane gets.
+    pub split_ratio: f32,
+    pub sidebar_width: f32,
+    pub sidebar_hidden: bool,
+    /// The app "Open in Terminal" uses ("Terminal", "iTerm", ... or any app name).
+    pub terminal: String,
+    /// List view widths of Date Modified, Size and Kind; Name takes the rest.
+    pub col_widths: [f32; 3],
+    /// Keyboard shortcuts changed from the defaults: action name -> chords like "cmd+shift+T".
+    /// An empty list means the action has no shortcut.
+    pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+    /// Use rsync for Sync to… between this Mac and an SFTP server when the server has it.
+    pub sync_rsync: bool,
+    /// The toolbar's buttons, in order (see ui::TOOL_ITEMS); "space" starts a new group.
+    pub toolbar: Vec<String>,
+}
+
+pub fn default_toolbar() -> Vec<String> {
+    ["view", "layout", "space", "newfolder", "info", "trash", "terminal", "connect", "space", "hidden", "mirror", "sync"].iter().map(|s| s.to_string()).collect()
 }
 
 impl Default for Settings {
@@ -67,6 +103,16 @@ impl Default for Settings {
             auto_folder_sizes: false,
             recent: Vec::new(),
             collapsed_groups: Vec::new(),
+            split: Split::Vertical,
+            single_pane: false,
+            split_ratio: 0.5,
+            sidebar_width: 190.0,
+            sidebar_hidden: false,
+            terminal: "Terminal".into(),
+            col_widths: [170.0, 80.0, 120.0],
+            shortcuts: Default::default(),
+            sync_rsync: true,
+            toolbar: default_toolbar(),
         }
     }
 }

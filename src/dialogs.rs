@@ -9,7 +9,7 @@ use crate::settings::{Policy, Workspace};
 use crate::sync::What;
 use crate::ui::{display_path, human_date, human_size, ACCENT, TEXT, TEXT_DIM};
 use crate::vfs;
-use egui::{Align2, Color32, Key, Vec2};
+use egui::{Align2, Color32, Key, Modifiers, Vec2};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -66,6 +66,37 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         fav.port = fav.protocol.default_port();
                     }
                     ui.end_row();
+
+                    if fav.protocol == Protocol::Sftp {
+                        ui.label("SSH Config");
+                        egui::ComboBox::from_id_salt("sshconfig").selected_text("Choose a host from ~/.ssh/config").width(280.0).show_ui(ui, |ui| {
+                            let hosts = crate::sshconfig::hosts();
+                            if hosts.is_empty() {
+                                ui.label(egui::RichText::new("No hosts in ~/.ssh/config").color(TEXT_DIM));
+                            }
+                            for h in hosts {
+                                let detail = match (&h.user, &h.hostname) {
+                                    (Some(u), Some(n)) => format!("{u}@{n}"),
+                                    (None, Some(n)) => n.clone(),
+                                    (Some(u), None) => format!("{u}@{}", h.alias),
+                                    (None, None) => String::new(),
+                                };
+                                let label = if detail.is_empty() { h.alias.clone() } else { format!("{}   {detail}", h.alias) };
+                                if ui.selectable_label(fav.host == h.alias, label).clicked() {
+                                    // the alias is kept as the server: HostName, User, Port, keys and
+                                    // proxies come from the config when connecting
+                                    fav.host = h.alias.clone();
+                                    fav.port = h.port.unwrap_or(22);
+                                    fav.username = h.user.clone().unwrap_or_default();
+                                    fav.key_path = String::new();
+                                    if fav.name.trim().is_empty() {
+                                        fav.name = h.alias.clone();
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
 
                     ui.label("Name");
                     ui.add(egui::TextEdit::singleline(&mut fav.name).hint_text("optional").desired_width(280.0));
@@ -145,7 +176,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                 });
                 let tip = match fav.protocol {
-                    Protocol::Sftp if fav.password.is_empty() && fav.key_path.trim().is_empty() => Some("With no password or key file, the keys in your SSH agent are tried."),
+                    Protocol::Sftp if fav.password.is_empty() && fav.key_path.trim().is_empty() => Some("With no password or key file, your SSH agent and the keys ~/.ssh/config names are tried. A host from ~/.ssh/config uses its HostName, User, Port and ProxyJump."),
                     Protocol::Smb if fav.path.trim().is_empty() => Some("Leave Share empty to see all the server's shares."),
                     Protocol::Ftp | Protocol::FtpTls if fav.username.trim().is_empty() => Some("No user name signs in as anonymous."),
                     _ => None,
@@ -216,6 +247,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     favorites::save(&app.favorites);
                     favorites::save_password(&f);
+                    app.sidebar.reconcile(&app.favorites);
+                    app.save_sidebar();
                 }
                 if save_only {
                     keep = false;
@@ -223,9 +256,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     *busy = true;
                     *error = None;
                     let (pn, f) = (*pane, fav.clone());
-                    *target = Some(app.panes[pn].uid);
+                    *target = None;
                     app.dialog = Some(dialog);
-                    app.connect(pn, f);
+                    let uid = app.connect(pn, f);
+                    if let Some(Dialog::Connect { target, .. }) = &mut app.dialog {
+                        *target = Some(uid);
+                    }
                     return;
                 }
             }
@@ -356,13 +392,199 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = false;
             }
         }
-        Dialog::Conflict { kind, items, clashes } => {
+        Dialog::ConfirmRemoveServer { fav } => {
+            let mut ok = false;
+            window("Remove Server").show(ctx, |ui| {
+                ui.label(format!("Remove “{}” from your servers?", fav.display_name()));
+                note(ui, "Its saved password is deleted from the Keychain. Open tabs stay connected.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    let b = egui::Button::new(egui::RichText::new("Remove").color(Color32::WHITE)).fill(Color32::from_rgb(0xD0, 0x3A, 0x2F));
+                    if ui.add(b).clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if esc {
+                keep = false;
+            }
+            if ok && keep {
+                favorites::forget_password(fav);
+                let id = fav.id;
+                app.favorites.retain(|x| x.id != id);
+                favorites::save(&app.favorites);
+                app.sidebar.reconcile(&app.favorites);
+                app.save_sidebar();
+                keep = false;
+            }
+        }
+        Dialog::ConfirmDeleteWorkspace { index } => {
+            let mut ok = false;
+            let name = app.workspaces.get(*index).map(|w| w.name.clone()).unwrap_or_default();
+            window("Delete Workspace").show(ctx, |ui| {
+                ui.label(format!("Delete the workspace “{name}”?"));
+                note(ui, "Open tabs stay as they are.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    let b = egui::Button::new(egui::RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(0xD0, 0x3A, 0x2F));
+                    if ui.add(b).clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if esc {
+                keep = false;
+            }
+            if ok && keep {
+                if *index < app.workspaces.len() {
+                    app.workspaces.remove(*index);
+                    crate::settings::save_workspaces(&app.workspaces);
+                }
+                keep = false;
+            }
+        }
+        Dialog::CustomizeToolbar { items } => {
+            let mut done = false;
+            window("Customize Toolbar").min_width(420.0).show(ctx, |ui| {
+                note(ui, "The toolbar shows these buttons, left to right. Order them with the arrows, add more below. A space starts a new group of buttons.");
+                ui.add_space(4.0);
+                let mut swap: Option<(usize, usize)> = None;
+                let mut remove: Option<usize> = None;
+                egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::Grid::new("toolbar-items").num_columns(3).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                        let n = items.len();
+                        for (i, id) in items.iter().enumerate() {
+                            let title = crate::ui::tool_title(id);
+                            ui.label(title);
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(i > 0, egui::Button::new("↑").small()).clicked() {
+                                    swap = Some((i, i - 1));
+                                }
+                                if ui.add_enabled(i + 1 < n, egui::Button::new("↓").small()).clicked() {
+                                    swap = Some((i, i + 1));
+                                }
+                            });
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                if let Some((x, y)) = swap {
+                    items.swap(x, y);
+                }
+                if let Some(i) = remove {
+                    items.remove(i);
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Add").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (id, title) in crate::ui::TOOL_ITEMS {
+                        if id != "space" && items.iter().any(|x| x == id) {
+                            continue;
+                        }
+                        if ui.button(format!("+ {title}")).clicked() {
+                            items.push(id.to_string());
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reset to Default").clicked() {
+                        *items = crate::settings::default_toolbar();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary("Done")).clicked() {
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            });
+            if esc {
+                keep = false;
+            }
+            if done && keep {
+                app.settings.toolbar = items.clone();
+                app.settings_changed();
+                keep = false;
+            }
+        }
+        Dialog::Prompt { title, text, purpose } => {
+            let mut ok = false;
+            window(title).min_width(320.0).show(ctx, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(text).desired_width(300.0));
+                if !r.has_focus() && !ui.ctx().memory(|m| m.focused().is_some()) {
+                    r.request_focus();
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.add(primary("OK")).clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if enter {
+                ok = true;
+            }
+            if esc {
+                keep = false;
+            }
+            let t = text.trim().to_string();
+            if ok && keep && !t.is_empty() {
+                use crate::app::Prompt;
+                use crate::sidebar::{Group, GroupKind};
+                match *purpose {
+                    Prompt::NewGroup => {
+                        let id = app.sidebar.next_id();
+                        // after the person's own groups, before the automatic lists at the bottom
+                        let at = app.sidebar.groups.iter().rposition(|g| g.kind.holds_items()).map(|i| i + 1).unwrap_or(0);
+                        app.sidebar.groups.insert(at, Group { id, name: t, kind: GroupKind::Custom, items: Vec::new(), collapsed: false });
+                    }
+                    Prompt::RenameGroup(g) => {
+                        if let Some(x) = app.sidebar.groups.get_mut(g) {
+                            x.name = t;
+                        }
+                    }
+                    Prompt::RenameWorkspace(i) => {
+                        if app.workspaces.iter().enumerate().any(|(j, w)| j != i && w.name == t) {
+                            app.dialog = Some(Dialog::Message(format!("A workspace named “{t}” already exists.")));
+                            return;
+                        }
+                        if let Some(w) = app.workspaces.get_mut(i) {
+                            w.name = t;
+                        }
+                        crate::settings::save_workspaces(&app.workspaces);
+                    }
+                    Prompt::RenameItem(g, i) => {
+                        if let Some(x) = app.sidebar.groups.get_mut(g).and_then(|x| x.items.get_mut(i)) {
+                            x.set_title(t);
+                        }
+                    }
+                }
+                app.save_sidebar();
+                keep = false;
+            }
+        }
+        Dialog::Conflict { kind, items, clashes, src, src_dir, dest } => {
             let mut choice: Option<Option<Policy>> = None;
             window("Items Already Exist").show(ctx, |ui| {
                 if clashes.len() == 1 {
-                    ui.label(format!("“{}” already exists in the other pane.", clashes[0]));
+                    ui.label(format!("“{}” already exists in “{}”.", clashes[0], dest.title));
                 } else {
-                    ui.label(format!("{} items already exist in the other pane.", clashes.len()));
+                    ui.label(format!("{} items already exist in “{}”.", clashes.len(), dest.title));
                 }
                 note(ui, "Folders with the same name are merged; the choice applies to the files inside them too. Settings (⌘,) can make a choice the default.");
                 ui.add_space(6.0);
@@ -390,7 +612,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if let Some(c) = choice {
                 if let Some(policy) = c {
                     let items = std::mem::take(items);
-                    app.start_transfer(*kind, a, items, policy);
+                    app.start_transfer_to(*kind, src.clone(), src_dir.clone(), items, dest.clone(), policy);
                 }
                 keep = false;
             }
@@ -769,6 +991,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let mut compare = false;
             let mut run = false;
             let before = format!("{opts:?}");
+            let rsync_ok = app.rsync_possible(s);
             window("Sync").min_width(560.0).show(ctx, |ui| {
                 egui::Grid::new("sync-where").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
                     ui.label("From");
@@ -791,6 +1014,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.checkbox(&mut opts.delete, egui::RichText::new("Delete items missing from the source").color(c));
                 });
                 ui.checkbox(&mut opts.compare_size, "Also update files whose size differs");
+                if rsync_ok {
+                    if ui.checkbox(&mut app.settings.sync_rsync, "Use rsync when the server has it").changed() {
+                        app.settings_changed();
+                    }
+                    if app.settings.sync_rsync {
+                        note(ui, "rsync copies only the changed parts of files. It signs in with your SSH agent or key file (not a password); when that fails, or the server has no rsync, the usual sync runs instead.");
+                    }
+                }
                 egui::Grid::new("sync-filters").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label("Only files named");
                     ui.add(egui::TextEdit::singleline(&mut opts.include).hint_text("all files, or e.g. *.html; *.css").desired_width(300.0));
@@ -863,7 +1094,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         Some(Ok(p)) => p.len(),
                         _ => 0,
                     };
-                    if ui.add_enabled(n > 0 && !*comparing, primary(&if n > 0 { format!("Sync {n} items") } else { "Sync".to_string() })).clicked() {
+                    let use_rsync = rsync_ok && app.settings.sync_rsync;
+                    let label = if n > 0 {
+                        format!("Sync {n} items")
+                    } else if use_rsync && plan.is_none() {
+                        "Sync with rsync".to_string()
+                    } else {
+                        "Sync".to_string()
+                    };
+                    let can = !*comparing && (n > 0 || (use_rsync && plan.is_none()));
+                    if ui.add_enabled(can, primary(&label)).clicked() {
                         run = true;
                     }
                 });
@@ -893,7 +1133,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
             }
             if run {
-                if let Some(Ok(actions)) = plan.take() {
+                if rsync_ok && app.settings.sync_rsync {
+                    let p = match plan.take() {
+                        Some(Ok(actions)) => Some(actions),
+                        _ => None,
+                    };
+                    app.start_rsync(s, opts.clone(), p);
+                } else if let Some(Ok(actions)) = plan.take() {
                     app.start_sync(s, actions);
                 }
                 keep = false;
@@ -1033,41 +1279,146 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = false;
             }
         }
-        Dialog::Settings => {
+        Dialog::Settings { tab, recording, filter } => {
             let before = format!("{:?}", app.settings);
-            window("Settings").min_width(420.0).show(ctx, |ui| {
-                ui.label(egui::RichText::new("Transfers").strong());
-                egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label("When a name exists");
-                    egui::ComboBox::from_id_salt("policy").selected_text(app.settings.policy.title()).width(200.0).show_ui(ui, |ui| {
-                        for p in Policy::ALL {
-                            ui.selectable_value(&mut app.settings.policy, p, p.title());
+            // a key pressed while recording becomes the action's shortcut
+            let mut recorded: Option<(crate::actions::Action, Modifiers, Key)> = None;
+            let mut stop_recording = false;
+            if let Some(act) = *recording {
+                ctx.input(|i| {
+                    for e in &i.events {
+                        if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
+                            if *key == Key::Escape && !modifiers.any() {
+                                stop_recording = true;
+                            } else {
+                                recorded = Some((act, *modifiers, *key));
+                            }
                         }
-                    });
-                    ui.end_row();
-                    ui.label("Failed transfers");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut app.settings.retry, "Retry");
-                        ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retries).range(1..=20).suffix(" times"));
-                        ui.label("after");
-                        ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retry_delay_secs).range(0..=600).suffix(" s"));
-                    });
-                    ui.end_row();
+                    }
                 });
-                note(ui, "Before retrying, a dropped FTP or SFTP connection is opened again.");
+            }
+            window("Settings").min_width(560.0).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(tab, 0, "General");
+                    ui.selectable_value(tab, 1, "Shortcuts");
+                });
                 ui.separator();
-                ui.label(egui::RichText::new("Browsing").strong());
-                ui.checkbox(&mut app.settings.show_hidden, "Show hidden files");
-                ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
-                ui.add_space(6.0);
-                if ui.add(primary("Done")).clicked() {
-                    keep = false;
+                if *tab == 0 {
+                    ui.label(egui::RichText::new("Transfers").strong());
+                    egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("When a name exists");
+                        egui::ComboBox::from_id_salt("policy").selected_text(app.settings.policy.title()).width(200.0).show_ui(ui, |ui| {
+                            for p in Policy::ALL {
+                                ui.selectable_value(&mut app.settings.policy, p, p.title());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Failed transfers");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut app.settings.retry, "Retry");
+                            ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retries).range(1..=20).suffix(" times"));
+                            ui.label("after");
+                            ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retry_delay_secs).range(0..=600).suffix(" s"));
+                        });
+                        ui.end_row();
+                        ui.label("Sync to…");
+                        ui.checkbox(&mut app.settings.sync_rsync, "Use rsync with SFTP servers that have it");
+                        ui.end_row();
+                    });
+                    note(ui, "Before retrying, a dropped FTP or SFTP connection is opened again.");
+                    ui.separator();
+                    ui.label(egui::RichText::new("Browsing").strong());
+                    ui.checkbox(&mut app.settings.show_hidden, "Show hidden files");
+                    ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
+                    ui.separator();
+                    ui.label(egui::RichText::new("Terminal").strong());
+                    egui::Grid::new("settings-term").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Open folders in");
+                        ui.horizontal(|ui| {
+                            let known = crate::settings::TERMINALS.contains(&app.settings.terminal.as_str());
+                            let shown = if known { app.settings.terminal.clone() } else { "Other…".to_string() };
+                            egui::ComboBox::from_id_salt("terminal").selected_text(shown).width(140.0).show_ui(ui, |ui| {
+                                for t in crate::settings::TERMINALS {
+                                    ui.selectable_value(&mut app.settings.terminal, t.to_string(), t);
+                                }
+                                if ui.selectable_label(!known, "Other…").clicked() && known {
+                                    app.settings.terminal = String::new();
+                                }
+                            });
+                            if !known {
+                                ui.add(egui::TextEdit::singleline(&mut app.settings.terminal).hint_text("App name").desired_width(140.0));
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    note(ui, "For SFTP tabs the terminal opens an ssh session in the same folder.");
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(filter).hint_text("🔍 Search commands").desired_width(260.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Reset All").clicked() {
+                                app.settings.shortcuts.clear();
+                                *recording = None;
+                            }
+                        });
+                    });
+                    note(ui, "Click a shortcut, then press the new keys. Esc cancels. Shortcuts with ⌘ or ⌃ also show in the menu bar.");
+                    ui.add_space(4.0);
+                    let q = filter.trim().to_lowercase();
+                    egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
+                        egui::Grid::new("shortcuts").num_columns(3).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                            for act in crate::actions::Action::ALL {
+                                let label = act.label();
+                                if !q.is_empty() && !label.to_lowercase().contains(&q) {
+                                    continue;
+                                }
+                                ui.label(label);
+                                let current = app.keymap.shortcut(act);
+                                let rec = *recording == Some(act);
+                                let text = if rec { "Press keys…".to_string() } else if current.is_empty() { "—".to_string() } else { current };
+                                let b = egui::Button::new(egui::RichText::new(text).color(if rec { ACCENT } else { TEXT })).min_size(Vec2::new(120.0, 0.0)).selected(rec);
+                                if ui.add(b).clicked() {
+                                    *recording = if rec { None } else { Some(act) };
+                                }
+                                ui.horizontal(|ui| {
+                                    let custom = app.settings.shortcuts.contains_key(&act.name());
+                                    if ui.add_enabled(!app.keymap.keys(act).is_empty(), egui::Button::new("Clear").small()).clicked() {
+                                        app.settings.shortcuts.insert(act.name(), Vec::new());
+                                    }
+                                    if ui.add_enabled(custom, egui::Button::new("Default").small()).clicked() {
+                                        app.settings.shortcuts.remove(&act.name());
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    });
                 }
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(primary("Done")).clicked() {
+                        keep = false;
+                    }
+                });
             });
+            if let Some((act, m, k)) = recorded {
+                let chord = (m, k);
+                // the keys move from whatever had them
+                if let Some(other) = app.keymap.user_of(chord, act) {
+                    let rest: Vec<String> = app.keymap.keys(other).iter().filter(|c| **c != chord).map(|(m, k)| crate::actions::chord_to_string(*m, *k)).collect();
+                    app.settings.shortcuts.insert(other.name(), rest);
+                }
+                app.settings.shortcuts.insert(act.name(), vec![crate::actions::chord_to_string(m, k)]);
+                *recording = None;
+            }
+            if stop_recording {
+                *recording = None;
+            }
             if format!("{:?}", app.settings) != before {
+                app.keymap = crate::actions::Keymap::new(&app.settings.shortcuts);
                 app.settings_changed();
             }
-            if esc || enter {
+            if recording.is_none() && !stop_recording && recorded.is_none() && (esc || (enter && ctx.memory(|m| m.focused().is_none()))) {
                 keep = false;
             }
         }

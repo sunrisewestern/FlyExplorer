@@ -280,22 +280,107 @@ pub fn reveal_in_finder(p: &Path) -> Res<()> {
     Ok(())
 }
 
-pub fn open_terminal_at(dir: &Path) -> Res<()> {
-    let st = Command::new("/usr/bin/open").args(["-a", "Terminal"]).arg(dir).status().map_err(|e| e.to_string())?;
-    if st.success() { Ok(()) } else { Err("Terminal couldn't be opened".into()) }
+fn osascript(lines: &[String]) -> Res<()> {
+    let mut cmd = Command::new("/usr/bin/osascript");
+    for l in lines {
+        cmd.arg("-e").arg(l);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
+fn as_quote(s: &str) -> String {
+    let body = s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r");
+    format!("\"{body}\"")
+}
+
+/// Opens Finder's own Get Info window for each item (macOS may ask once to let the app
+/// control Finder).
+pub fn finder_info(paths: &[PathBuf]) -> Res<()> {
+    let mut lines = vec!["tell application \"Finder\"".to_string(), "activate".to_string()];
+    for p in paths {
+        lines.push(format!("open information window of (POSIX file {} as alias)", as_quote(&p.to_string_lossy())));
+    }
+    lines.push("end tell".into());
+    osascript(&lines)
+}
+
+/// The terminal app's name as `open -a` knows it.
+fn terminal_app(app: &str) -> String {
+    let a = app.trim();
+    if a.is_empty() { "Terminal".into() } else { a.to_string() }
+}
+
+fn open_a(app: &str, args: &[&std::ffi::OsStr]) -> Res<()> {
+    let st = Command::new("/usr/bin/open").args(args).status().map_err(|e| e.to_string())?;
+    if st.success() { Ok(()) } else { Err(format!("{app} couldn't be opened. Is it installed? (Settings → Terminal app)")) }
+}
+
+/// Opens a new terminal window in `dir`, in the app chosen in Settings.
+pub fn open_terminal_at(app: &str, dir: &Path) -> Res<()> {
+    let app = terminal_app(app);
+    let d = dir.as_os_str();
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+    let lower = app.to_lowercase();
+    if lower.starts_with("iterm") {
+        // a new tab whose shell starts in the folder
+        let cmd = format!("cd {} && clear", sh_quote(&dir.to_string_lossy()));
+        return iterm_run(&cmd);
+    }
+    let wd = format!("--working-directory={}", dir.to_string_lossy());
+    match lower.as_str() {
+        "ghostty" => open_a(&app, &[os("-na"), os("Ghostty"), os("--args"), std::ffi::OsStr::new(&wd)]),
+        "alacritty" => open_a(&app, &[os("-na"), os("Alacritty"), os("--args"), std::ffi::OsStr::new(&wd)]),
+        "kitty" => open_a(&app, &[os("-na"), os("kitty"), os("--args"), os("--directory"), d]),
+        "wezterm" => open_a(&app, &[os("-na"), os("WezTerm"), os("--args"), os("start"), os("--cwd"), d]),
+        _ => open_a(&app, &[os("-a"), std::ffi::OsStr::new(&app), d]),
+    }
+}
+
+/// Runs a command in a new iTerm tab of the front window (a new window when iTerm has
+/// none, or only minimized ones). Slow when iTerm has to start: call it off the main thread.
+fn iterm_run(command: &str) -> Res<()> {
+    // the command is typed into a live shell: a control character in a folder name would act
+    // as a key press there (Ctrl-C, Return), so such names aren't sent at all
+    if command.chars().any(|ch| ch.is_control()) {
+        return Err("iTerm couldn't be opened there: the folder's name has control characters (such as a line break) in it.".into());
+    }
+    let c = as_quote(command);
+    osascript(&[
+        "set wasRunning to application \"iTerm\" is running".into(),
+        "tell application \"iTerm\"".into(),
+        "activate".into(),
+        // a freshly started iTerm opens (or restores) its own windows: wait for them
+        "if not wasRunning then".into(),
+        "repeat 20 times".into(),
+        "if (count of windows) > 0 then exit repeat".into(),
+        "delay 0.1".into(),
+        "end repeat".into(),
+        "end if".into(),
+        "if current window is missing value then".into(),
+        "set w to (create window with default profile)".into(),
+        format!("tell current session of w to write text {c}"),
+        // the window a fresh iTerm opened by itself: use its one tab, not a second one
+        "else if (not wasRunning) and (count of tabs of current window) = 1 then".into(),
+        format!("tell current session of current window to write text {c}"),
+        "else".into(),
+        "tell current window to set t to (create tab with default profile)".into(),
+        format!("tell current session of t to write text {c}"),
+        "end if".into(),
+        "end tell".into(),
+    ])
+    .map_err(|e| format!("iTerm couldn't be opened.\n\n{e}"))
 }
 
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Opens Terminal with an SSH session to the server, in the given folder.
-pub fn open_terminal_ssh(user: &str, host: &str, port: u16, key: &str, dir: &str) -> Res<()> {
-    let tmp = std::env::temp_dir().join("FlyExplorer terminal");
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let file = tmp.join(format!("ssh-{}.command", std::process::id()));
+/// Opens the terminal app with an SSH session to the server, in the given folder.
+/// `host` may be a Host alias from ~/.ssh/config: ssh reads the config itself.
+pub fn open_terminal_ssh(app: &str, user: &str, host: &str, port: u16, key: &str, dir: &str) -> Res<()> {
     let mut cmd = String::from("ssh -t");
-    if port != 22 {
+    if port != 22 && port != 0 {
         cmd += &format!(" -p {port}");
     }
     if !key.trim().is_empty() {
@@ -304,12 +389,164 @@ pub fn open_terminal_ssh(user: &str, host: &str, port: u16, key: &str, dir: &str
     let target = if user.is_empty() { host.to_string() } else { format!("{user}@{host}") };
     let remote = format!("cd {} && exec \"$SHELL\" -l", sh_quote(dir));
     cmd += &format!(" {} {}", sh_quote(&target), sh_quote(&remote));
+    let app = terminal_app(app);
+    let lower = app.to_lowercase();
+    if lower.starts_with("iterm") {
+        return iterm_run(&cmd);
+    }
+    let tmp = std::env::temp_dir().join("FlyExplorer terminal");
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let file = tmp.join(format!("ssh-{}-{}.command", std::process::id(), crate::mac::now_ms()));
     let script = format!("#!/bin/sh\nrm -f {}\nexec {cmd}\n", sh_quote(&file.to_string_lossy()));
     std::fs::write(&file, script).map_err(|e| e.to_string())?;
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700));
-    let st = Command::new("/usr/bin/open").args(["-a", "Terminal"]).arg(&file).status().map_err(|e| e.to_string())?;
-    if st.success() { Ok(()) } else { Err("Terminal couldn't be opened".into()) }
+    let f = file.as_os_str();
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+    match lower.as_str() {
+        "ghostty" => open_a(&app, &[os("-na"), os("Ghostty"), os("--args"), os("-e"), f]),
+        "alacritty" => open_a(&app, &[os("-na"), os("Alacritty"), os("--args"), os("-e"), f]),
+        "kitty" => open_a(&app, &[os("-na"), os("kitty"), os("--args"), f]),
+        "wezterm" => open_a(&app, &[os("-na"), os("WezTerm"), os("--args"), os("start"), os("--"), f]),
+        _ => open_a(&app, &[os("-a"), std::ffi::OsStr::new(&app), f]),
+    }
+}
+
+pub fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+// ------------------------------------------------------------------ the menu bar
+
+/// Takes the shortcut off the menu bar items with these titles (all menus, nested too).
+/// muda can set a shortcut but not remove one, so this does it on the NSMenuItems.
+pub fn clear_key_equivalents(titles: &[String]) {
+    if titles.is_empty() {
+        return;
+    }
+    unsafe fn walk(menu: Id, titles: &[String], empty: Id, skip: Id) {
+        unsafe {
+            let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            let count: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
+            let at: unsafe extern "C" fn(Id, Sel, isize) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
+            let utf8: unsafe extern "C" fn(Id, Sel) -> *const c_char = std::mem::transmute(objc_msgSend as *const ());
+            if menu.is_null() {
+                return;
+            }
+            for i in 0..count(menu, sel("numberOfItems")) {
+                let item = at(menu, sel("itemAtIndex:"), i);
+                if item.is_null() {
+                    continue;
+                }
+                let sub = send0(item, sel("submenu"));
+                if !sub.is_null() {
+                    // macOS's Services menu isn't the app's: leave its shortcuts alone
+                    if sub != skip {
+                        walk(sub, titles, empty, skip);
+                    }
+                    continue;
+                }
+                let t = send0(item, sel("title"));
+                let p = if t.is_null() { std::ptr::null() } else { utf8(t, sel("UTF8String")) };
+                if p.is_null() {
+                    continue;
+                }
+                let title = std::ffi::CStr::from_ptr(p).to_string_lossy();
+                if titles.iter().any(|x| *x == title) {
+                    set(item, sel("setKeyEquivalent:"), empty);
+                }
+            }
+        }
+    }
+    let empty = CFString::new("");
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let app = send0(class("NSApplication"), sel("sharedApplication"));
+        if !app.is_null() {
+            let services = send0(app, sel("servicesMenu"));
+            walk(send0(app, sel("mainMenu")), titles, empty.as_concrete_TypeRef() as Id, services);
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+// ------------------------------------------------------------------ the file clipboard
+
+/// The pasteboard's change count: it goes up whenever anything is copied, here or elsewhere.
+pub fn pasteboard_change_count() -> isize {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let count: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
+        let pb = send0(class("NSPasteboard"), sel("generalPasteboard"));
+        let n = count(pb, sel("changeCount"));
+        objc_autoreleasePoolPop(pool);
+        n
+    }
+}
+
+/// Puts files on the system clipboard, so Finder (and other apps) can paste them.
+/// Returns the new change count.
+pub fn pasteboard_write_files(paths: &[PathBuf]) -> isize {
+    let urls: Vec<CFURL> = paths.iter().filter_map(|p| file_url(p)).collect();
+    let arr = CFArray::from_CFTypes(&urls);
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send1: unsafe extern "C" fn(Id, Sel, Id) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+        let pb = send0(class("NSPasteboard"), sel("generalPasteboard"));
+        send0(pb, sel("clearContents"));
+        send1(pb, sel("writeObjects:"), arr.as_concrete_TypeRef() as Id);
+        objc_autoreleasePoolPop(pool);
+    }
+    pasteboard_change_count()
+}
+
+/// Files on the system clipboard (copied in Finder, for example).
+pub fn pasteboard_read_files() -> Vec<PathBuf> {
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    let key = CFString::new("NSPasteboardURLReadingFileURLsOnlyKey");
+    let opts = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFBoolean::true_value().as_CFType())]);
+    let mut out = Vec::new();
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send2: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let pb = send0(class("NSPasteboard"), sel("generalPasteboard"));
+        let classes = send1(class("NSArray"), sel("arrayWithObject:"), class("NSURL"));
+        let res = send2(pb, sel("readObjectsForClasses:options:"), classes, opts.as_concrete_TypeRef() as Id);
+        if !res.is_null() {
+            let arr: CFArray<CFURL> = CFArray::wrap_under_get_rule(res as CFArrayRef);
+            for u in arr.iter() {
+                if let Some(p) = u.to_path() {
+                    out.push(p);
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    out
+}
+
+/// Free space on the disk holding `p`, in bytes.
+pub fn free_space(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_bsize as u64)
+}
+
+/// The disk an item is on (to tell a move within one disk from a copy to another).
+pub fn device_of(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| m.dev())
 }
 
 #[cfg(test)]
@@ -335,4 +572,77 @@ mod tests {
         assert!(f.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ------------------------------------------------------------------ back / forward from the mouse
+
+static NAV_BACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static NAV_FORWARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Watches the app's events for the mouse's back and forward buttons (buttons 4 and 5) and
+/// for swipe gestures, which mouse utilities such as SteerMouse or Logitech Options send for
+/// those buttons. `take_nav` reads what came in. Call once, on the main thread.
+pub fn watch_navigation(ctx: egui::Context) {
+    const SWIPE: u64 = 31;
+    const OTHER_DOWN: u64 = 25;
+    let debug = std::env::var_os("FLYEXPLORER_DEBUG_INPUT").is_some();
+    let handler = block2::RcBlock::new(move |event: *mut c_void| -> *mut c_void {
+        if event.is_null() {
+            return event;
+        }
+        unsafe {
+            let kind: unsafe extern "C" fn(Id, Sel) -> u64 = std::mem::transmute(objc_msgSend as *const ());
+            let num: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
+            let float: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc_msgSend as *const ());
+            let t = kind(event, sel("type"));
+            let mut hit = None;
+            if t == OTHER_DOWN {
+                let b = num(event, sel("buttonNumber"));
+                if debug {
+                    eprintln!("input: other mouse button {b}");
+                }
+                hit = match b {
+                    3 => Some(true),
+                    4 => Some(false),
+                    _ => None,
+                };
+            } else if t == SWIPE {
+                let dx = float(event, sel("deltaX"));
+                if debug {
+                    eprintln!("input: swipe deltaX {dx}");
+                }
+                // a swipe to the right goes back, as in Finder and Safari
+                if dx > 0.0 {
+                    hit = Some(true);
+                } else if dx < 0.0 {
+                    hit = Some(false);
+                }
+            }
+            match hit {
+                Some(true) => {
+                    NAV_BACK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ctx.request_repaint();
+                }
+                Some(false) => {
+                    NAV_FORWARD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ctx.request_repaint();
+                }
+                None => {}
+            }
+        }
+        event
+    });
+    unsafe {
+        let add: unsafe extern "C" fn(Id, Sel, u64, *const c_void) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let mask: u64 = (1 << SWIPE) | (1 << OTHER_DOWN);
+        let block: &block2::Block<dyn Fn(*mut c_void) -> *mut c_void> = &handler;
+        let _monitor = add(class("NSEvent"), sel("addLocalMonitorForEventsMatchingMask:handler:"), mask, block as *const _ as *const c_void);
+    }
+    // the monitor keeps a copy of the block; this one can stay too
+    std::mem::forget(handler);
+}
+
+/// How many back and forward presses came in since the last call.
+pub fn take_nav() -> (u32, u32) {
+    (NAV_BACK.swap(0, std::sync::atomic::Ordering::SeqCst), NAV_FORWARD.swap(0, std::sync::atomic::Ordering::SeqCst))
 }

@@ -66,8 +66,19 @@ pub trait Vfs: Send {
     fn is_remote(&self) -> bool {
         true
     }
+    /// Which server and account this connection reaches ("user@host:port"), so that two
+    /// connections to the same one (two tabs, the same favorite twice) count as the same
+    /// place. None on this Mac.
+    fn place(&self) -> Option<String> {
+        None
+    }
     /// Closes the connection (unmounts, quits...). Best effort.
     fn disconnect(&mut self) {}
+
+    /// Runs a shell command on the server (SFTP only): exit status and output.
+    fn exec(&mut self, _command: &str) -> Res<(i32, String)> {
+        Err("Commands can only be run on SFTP servers".into())
+    }
     /// Opens the connection again after it dropped. Used before retrying a transfer.
     fn reconnect(&mut self) -> Res<()> {
         Ok(())
@@ -121,6 +132,38 @@ pub trait Vfs: Send {
         let _ = std::fs::remove_file(&tmp);
         r
     }
+}
+
+/// Whether two folder paths are the same folder (on this Mac, links in the paths count).
+pub fn same_dir(a: &str, b: &str, local: bool) -> bool {
+    if a.trim_end_matches('/') == b.trim_end_matches('/') {
+        return true;
+    }
+    local && matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Whether `dir` is the folder `item` or inside it. On this Mac (`local`) links in the
+/// paths count too, so /tmp/a/b is found inside /private/tmp/a.
+pub fn is_within(dir: &str, item: &str, local: bool) -> bool {
+    let plain = |d: &str, i: &str| {
+        let (d, i) = (d.trim_end_matches('/'), i.trim_end_matches('/'));
+        d == i || i.is_empty() || d.starts_with(&format!("{i}/"))
+    };
+    if plain(dir, item) {
+        return true;
+    }
+    if !local {
+        return false;
+    }
+    match (std::fs::canonicalize(dir), std::fs::canonicalize(item)) {
+        (Ok(d), Ok(i)) => d.starts_with(&i),
+        _ => false,
+    }
+}
+
+/// A server and account as `Vfs::place` gives it: host names don't care about case.
+pub fn place_id(user: &str, host: &str, port: u16) -> String {
+    format!("{user}@{}:{port}", host.trim().to_ascii_lowercase())
 }
 
 pub fn join(dir: &str, name: &str) -> String {
@@ -337,6 +380,14 @@ fn list_local_opts(dir: &Path, with_tags: bool) -> Res<Vec<Entry>> {
 }
 
 pub fn copy_local(from: &Path, to: &Path, progress: &mut dyn FnMut(u64)) -> Res<()> {
+    // the same file under another path (a link in the path, a different letter case):
+    // opening it for writing would empty it
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(from), std::fs::metadata(to)) {
+        use std::os::unix::fs::MetadataExt;
+        if a.dev() == b.dev() && a.ino() == b.ino() {
+            return Err(format!("“{}” would be copied onto itself", from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        }
+    }
     let mut r = std::fs::File::open(from).map_err(|e| e.to_string())?;
     let mut w = std::fs::File::create(to).map_err(|e| e.to_string())?;
     copy_with_progress(&mut r, &mut w, progress).map_err(|e| e.to_string())?;
@@ -440,6 +491,35 @@ pub fn mode_string(mode: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_ids_ignore_host_case() {
+        assert_eq!(place_id("bob", " Example.COM ", 22), "bob@example.com:22");
+        assert_ne!(place_id("bob", "example.com", 22), place_id("Bob", "example.com", 22));
+        assert_ne!(place_id("bob", "example.com", 22), place_id("bob", "example.com", 2222));
+    }
+
+    #[test]
+    fn same_file_under_a_link_is_not_emptied() {
+        let base = std::env::temp_dir().join(format!("flyexplorer-vfs-test-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let link = base.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(real.join("a.txt"), "hello").unwrap();
+        // the same file reached through the link: refused, and left as it was
+        assert!(copy_local(&link.join("a.txt"), &real.join("a.txt"), &mut |_| {}).is_err());
+        assert_eq!(std::fs::read_to_string(real.join("a.txt")).unwrap(), "hello");
+        // folders through the link count as the same, and as inside
+        let (l, r) = (link.to_string_lossy().to_string(), real.to_string_lossy().to_string());
+        assert!(same_dir(&l, &r, true));
+        assert!(is_within(&format!("{l}/sub"), &r, true));
+        assert!(!is_within(&format!("{l}/sub"), &r, false));
+        assert!(is_within("/a/b", "/a/b/", false));
+        assert!(!is_within("/a/bc", "/a/b", false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn globs() {

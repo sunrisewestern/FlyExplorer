@@ -1,39 +1,49 @@
-//! Drawing: menu bar, toolbar, sidebar, the two panes (tabs, path bar, list / icon / column
-//! views) and the activities bar.
+//! Drawing, in the style of macOS Finder: the toolbar (in the title bar), the sidebar, the two
+//! panes (tabs, list / icon / column views, path bar) and the status bar. The menu bar is
+//! the native one (menu.rs).
 
 use crate::actions::Action;
-use crate::app::{App, Dialog, SortKey};
-use crate::favorites::Favorite;
-use crate::settings::ViewMode;
+use crate::app::{App, Dialog, DropTarget, Marquee, SideDrag, SortKey};
+use crate::settings::{Split, ViewMode};
+use crate::sidebar::{GroupKind, Item as SItem};
 use crate::vfs::{self, Entry};
 use egui::{Align2, Color32, CornerRadius, FontId, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-pub const ROW_H: f32 = 22.0;
-const SIDEBAR_W: f32 = 200.0;
-const COL_SIZE: f32 = 78.0;
-const COL_DATE: f32 = 140.0;
-const COL_KIND: f32 = 96.0;
-const ICON_CELL: Vec2 = Vec2::new(96.0, 92.0);
-const COLUMN_W: f32 = 220.0;
+pub const ROW_H: f32 = 24.0;
+const ICON_CELL: Vec2 = Vec2::new(100.0, 96.0);
+const COLUMN_W: f32 = 230.0;
+const TOOLBAR_H: f32 = 52.0;
+const TAB_H: f32 = 28.0;
+const HEAD_H: f32 = 26.0;
+const PATHBAR_H: f32 = 26.0;
+/// Room for the window's traffic lights when the sidebar is hidden.
+const TRAFFIC_W: f32 = 78.0;
 
-pub const BG: Color32 = Color32::from_rgb(0xEC, 0xEC, 0xEC);
-const SIDEBAR_BG: Color32 = Color32::from_rgb(0xE4, 0xE4, 0xE8);
-const BAR_BG: Color32 = Color32::from_rgb(0xE8, 0xE8, 0xEB);
+pub const BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+const SIDEBAR_BG: Color32 = Color32::from_rgb(0xEE, 0xED, 0xF0);
+const TOOLBAR_BG: Color32 = Color32::from_rgb(0xFB, 0xFB, 0xFB);
 const LIST_BG: Color32 = Color32::WHITE;
 const ROW_ALT: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xF5);
 pub const SEL_ACTIVE: Color32 = Color32::from_rgb(0x0A, 0x64, 0xD6);
-const SEL_INACTIVE: Color32 = Color32::from_rgb(0xD4, 0xD4, 0xD8);
-pub const TEXT: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x80, 0x80, 0x86);
-const SECTION: Color32 = Color32::from_rgb(0x8C, 0x8C, 0x92);
-pub const LINE: Color32 = Color32::from_rgb(0xD0, 0xD0, 0xD4);
-const FOLDER: Color32 = Color32::from_rgb(0x55, 0xA6, 0xE8);
+const SEL_INACTIVE: Color32 = Color32::from_rgb(0xDC, 0xDC, 0xDE);
+pub const TEXT: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1F);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0x86, 0x86, 0x8B);
+const HEAD_TEXT: Color32 = Color32::from_rgb(0x5E, 0x5E, 0x63);
+const SECTION: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x93);
+pub const LINE: Color32 = Color32::from_rgb(0xE1, 0xE1, 0xE3);
+const FOLDER_BACK: Color32 = Color32::from_rgb(0x4F, 0x9E, 0xE6);
+const FOLDER_FRONT: Color32 = Color32::from_rgb(0x70, 0xB6, 0xF4);
 pub const ACCENT: Color32 = Color32::from_rgb(0x0A, 0x64, 0xD6);
-const TAB_BAR: Color32 = Color32::from_rgb(0xDE, 0xDE, 0xE3);
-const TAB_IDLE: Color32 = Color32::from_rgb(0xEA, 0xEA, 0xEE);
+const SIDE_ICON: Color32 = Color32::from_rgb(0x1E, 0x7C, 0xF2);
+const TOOL_ICON: Color32 = Color32::from_rgb(0x4A, 0x4A, 0x4E);
+const TAB_BAR: Color32 = Color32::from_rgb(0xEA, 0xEA, 0xEC);
+const TAB_CUR: Color32 = Color32::from_rgb(0xF8, 0xF8, 0xF9);
+const WORKSPACE_ICON: Color32 = Color32::from_rgb(0x34, 0xA8, 0x53);
+const PATH_BG: Color32 = Color32::from_rgb(0xF7, 0xF7, 0xF8);
 
 // ------------------------------------------------------------------ helpers
 
@@ -82,92 +92,348 @@ pub fn human_size(n: u64) -> String {
         v /= 1000.0;
         u += 1;
     }
-    if v < 10.0 { format!("{v:.1} {}", units[u]) } else { format!("{v:.0} {}", units[u]) }
+    if v < 10.0 { format!("{v:.1} {}", units[u]) } else if v < 100.0 { format!("{v:.1} {}", units[u]) } else { format!("{v:.0} {}", units[u]) }
 }
 
+/// Finder's way: "Today at 4:04 PM", "Mar 7, 2023 at 2:59 PM".
 pub fn human_date(t: Option<SystemTime>) -> String {
     let Some(t) = t else { return "--".into() };
     let d: chrono::DateTime<chrono::Local> = t.into();
     let today = chrono::Local::now().date_naive();
     if d.date_naive() == today {
-        format!("Today at {}", d.format("%H:%M"))
+        format!("Today at {}", d.format("%-I:%M %p"))
     } else if Some(d.date_naive()) == today.pred_opt() {
-        format!("Yesterday at {}", d.format("%H:%M"))
+        format!("Yesterday at {}", d.format("%-I:%M %p"))
     } else {
-        d.format("%-d %b %Y at %H:%M").to_string()
+        d.format("%b %-d, %Y at %-I:%M %p").to_string()
     }
 }
 
+fn load_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut add = |key: &str, path: &str, index: u32, first: bool| {
+        if let Ok(bytes) = std::fs::read(path) {
+            let blob: egui::epaint::text::Blob = std::sync::Arc::new(bytes);
+            fonts.font_data.insert(key.into(), std::sync::Arc::new(egui::FontData::from_blob(blob, index)));
+            let fam = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+            if first { fam.insert(0, key.into()) } else { fam.push(key.into()) }
+        }
+    };
+    // San Francisco, like the rest of macOS; a Chinese/Japanese font for names in those scripts
+    add("sf", "/System/Library/Fonts/SFNS.ttf", 0, true);
+    add("cjk", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0, false);
+    ctx.set_fonts(fonts);
+}
+
 pub fn style(ctx: &egui::Context) {
+    load_fonts(ctx);
     let mut v = egui::Visuals::light();
     v.panel_fill = BG;
     v.window_fill = Color32::from_rgb(0xF6, 0xF6, 0xF6);
     v.extreme_bg_color = Color32::WHITE;
     v.selection.bg_fill = SEL_ACTIVE;
-    v.widgets.inactive.corner_radius = CornerRadius::same(5);
-    v.widgets.hovered.corner_radius = CornerRadius::same(5);
-    v.widgets.active.corner_radius = CornerRadius::same(5);
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+        w.corner_radius = CornerRadius::same(6);
+    }
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xFB, 0xFB, 0xFB);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xC8, 0xC8, 0xCC));
-    v.window_corner_radius = CornerRadius::same(10);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xD6, 0xD6, 0xDA));
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(8);
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
-        s.spacing.button_padding = Vec2::new(8.0, 3.0);
+        s.spacing.button_padding = Vec2::new(9.0, 3.0);
+        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.0));
+        s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
     });
 }
 
-fn paint_folder(p: &egui::Painter, c: Pos2, color: Color32) {
-    paint_folder_sized(p, c, 1.0, color);
+// ------------------------------------------------------------------ icons, drawn
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ic {
+    Back,
+    Forward,
+    List,
+    Grid,
+    Columns,
+    SplitV,
+    SplitH,
+    Single,
+    Sidebar,
+    FolderPlus,
+    Info,
+    Trash,
+    Terminal,
+    Globe,
+    Eye,
+    Mirror,
+    Home,
+    Desktop,
+    Doc,
+    Download,
+    Apps,
+    Folder,
+    Disk,
+    Sync,
+    Refresh,
+    Find,
+    QuickLook,
+    CopyOther,
+    MoveOther,
+    Swap,
+    Up,
+    NewTab,
+    Workspace,
 }
 
-fn paint_folder_sized(p: &egui::Painter, c: Pos2, k: f32, color: Color32) {
-    let body = Rect::from_center_size(c + Vec2::new(0.0, 1.0 * k), Vec2::new(16.0, 11.0) * k);
-    let tab = Rect::from_min_size(body.min - Vec2::new(0.0, 2.5 * k), Vec2::new(7.0, 4.0) * k);
+fn poly(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], closed: bool, s: Stroke) {
+    let v: Vec<Pos2> = pts.iter().map(|(x, y)| c + Vec2::new(*x, *y)).collect();
+    if closed {
+        p.add(egui::Shape::closed_line(v, s));
+    } else {
+        p.add(egui::Shape::line(v, s));
+    }
+}
+
+fn ellipse(c: Pos2, rx: f32, ry: f32) -> Vec<Pos2> {
+    (0..32).map(|i| {
+        let a = i as f32 / 32.0 * std::f32::consts::TAU;
+        c + Vec2::new(rx * a.cos(), ry * a.sin())
+    }).collect()
+}
+
+fn icon(p: &egui::Painter, c: Pos2, ic: Ic, col: Color32) {
+    let s = Stroke::new(1.5, col);
+    let thin = Stroke::new(1.2, col);
+    let r = |w: f32, h: f32| Rect::from_center_size(c, Vec2::new(w, h));
+    match ic {
+        Ic::Back => poly(p, c, &[(3.0, -6.5), (-3.0, 0.0), (3.0, 6.5)], false, Stroke::new(2.0, col)),
+        Ic::Forward => poly(p, c, &[(-3.0, -6.5), (3.0, 0.0), (-3.0, 6.5)], false, Stroke::new(2.0, col)),
+        Ic::List => {
+            for y in [-4.5f32, 0.0, 4.5] {
+                p.circle_filled(c + Vec2::new(-6.5, y), 1.2, col);
+                p.line_segment([c + Vec2::new(-3.5, y), c + Vec2::new(7.5, y)], s);
+            }
+        }
+        Ic::Grid => {
+            for (x, y) in [(-3.5f32, -3.5f32), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
+                p.rect_stroke(Rect::from_center_size(c + Vec2::new(x, y), Vec2::splat(5.0)), CornerRadius::same(1), thin, StrokeKind::Middle);
+            }
+        }
+        Ic::Columns => {
+            p.rect_stroke(r(16.0, 12.0), CornerRadius::same(2), thin, StrokeKind::Middle);
+            for x in [-2.7f32, 2.7] {
+                p.line_segment([c + Vec2::new(x, -6.0), c + Vec2::new(x, 6.0)], thin);
+            }
+        }
+        Ic::SplitV | Ic::SplitH | Ic::Single | Ic::Sidebar => {
+            p.rect_stroke(r(17.0, 13.0), CornerRadius::same(2), thin, StrokeKind::Middle);
+            match ic {
+                Ic::SplitV => {
+                    p.line_segment([c + Vec2::new(0.0, -6.5), c + Vec2::new(0.0, 6.5)], thin);
+                }
+                Ic::SplitH => {
+                    p.line_segment([c + Vec2::new(-8.5, 0.0), c + Vec2::new(8.5, 0.0)], thin);
+                }
+                Ic::Sidebar => {
+                    p.rect_filled(Rect::from_min_max(c + Vec2::new(-8.5, -6.5), c + Vec2::new(-3.0, 6.5)), CornerRadius::same(1), col.gamma_multiply(0.35));
+                    p.line_segment([c + Vec2::new(-3.0, -6.5), c + Vec2::new(-3.0, 6.5)], thin);
+                }
+                _ => {}
+            }
+        }
+        Ic::FolderPlus | Ic::Folder => {
+            poly(p, c, &[(-7.5, -5.0), (-2.5, -5.0), (-0.5, -3.0), (7.5, -3.0), (7.5, 5.5), (-7.5, 5.5)], true, thin);
+            p.line_segment([c + Vec2::new(-7.5, -1.0), c + Vec2::new(7.5, -1.0)], Stroke::new(1.0, col.gamma_multiply(0.6)));
+            if ic == Ic::FolderPlus {
+                p.line_segment([c + Vec2::new(0.0, 0.5), c + Vec2::new(0.0, 4.5)], thin);
+                p.line_segment([c + Vec2::new(-2.0, 2.5), c + Vec2::new(2.0, 2.5)], thin);
+            }
+        }
+        Ic::Info => {
+            p.circle_stroke(c, 7.5, thin);
+            p.circle_filled(c + Vec2::new(0.0, -3.2), 1.0, col);
+            p.line_segment([c + Vec2::new(0.0, -0.8), c + Vec2::new(0.0, 4.2)], Stroke::new(1.6, col));
+        }
+        Ic::Trash => {
+            p.line_segment([c + Vec2::new(-7.0, -4.5), c + Vec2::new(7.0, -4.5)], thin);
+            poly(p, c, &[(-2.5, -4.5), (-2.0, -7.0), (2.0, -7.0), (2.5, -4.5)], false, thin);
+            poly(p, c, &[(-5.5, -4.5), (-4.5, 7.0), (4.5, 7.0), (5.5, -4.5)], false, thin);
+            for x in [-2.0f32, 0.0, 2.0] {
+                p.line_segment([c + Vec2::new(x, -1.5), c + Vec2::new(x, 4.5)], Stroke::new(1.0, col));
+            }
+        }
+        Ic::Terminal => {
+            p.rect_stroke(r(17.0, 13.0), CornerRadius::same(2.5 as u8), thin, StrokeKind::Middle);
+            poly(p, c, &[(-5.0, -3.0), (-2.0, 0.0), (-5.0, 3.0)], false, thin);
+            p.line_segment([c + Vec2::new(0.0, 3.0), c + Vec2::new(4.5, 3.0)], thin);
+        }
+        Ic::Globe => {
+            p.circle_stroke(c, 7.5, thin);
+            p.add(egui::Shape::closed_line(ellipse(c, 3.2, 7.5), Stroke::new(1.0, col)));
+            p.line_segment([c + Vec2::new(-7.5, 0.0), c + Vec2::new(7.5, 0.0)], Stroke::new(1.0, col));
+        }
+        Ic::Eye => {
+            let mut pts = Vec::new();
+            for i in 0..=16 {
+                let t = i as f32 / 16.0 * std::f32::consts::PI;
+                pts.push(c + Vec2::new(-8.0 * t.cos(), -5.0 * t.sin()));
+            }
+            for i in 0..=16 {
+                let t = i as f32 / 16.0 * std::f32::consts::PI;
+                pts.push(c + Vec2::new(8.0 * t.cos(), 5.0 * t.sin()));
+            }
+            p.add(egui::Shape::closed_line(pts, thin));
+            p.circle_stroke(c, 2.6, thin);
+        }
+        Ic::Mirror => {
+            // a shape and its reflection across a dashed line
+            poly(p, c, &[(-2.5, -6.0), (-2.5, 6.0), (-8.5, 6.0)], true, thin);
+            p.add(egui::Shape::convex_polygon(
+                vec![c + Vec2::new(2.5, -6.0), c + Vec2::new(8.5, 6.0), c + Vec2::new(2.5, 6.0)],
+                col,
+                Stroke::NONE,
+            ));
+            for i in 0..4 {
+                let y = -7.5 + i as f32 * 4.0;
+                p.line_segment([c + Vec2::new(0.0, y), c + Vec2::new(0.0, y + 2.2)], Stroke::new(1.2, col));
+            }
+        }
+        Ic::Sync => {
+            p.line_segment([c + Vec2::new(-7.0, -3.0), c + Vec2::new(7.0, -3.0)], thin);
+            poly(p, c, &[(4.0, -6.0), (7.0, -3.0), (4.0, 0.0)], false, thin);
+            p.line_segment([c + Vec2::new(-7.0, 3.5), c + Vec2::new(7.0, 3.5)], thin);
+            poly(p, c, &[(-4.0, 0.5), (-7.0, 3.5), (-4.0, 6.5)], false, thin);
+        }
+        Ic::Refresh => {
+            let mut pts = Vec::new();
+            for i in 0..=20 {
+                let t = -0.35 + i as f32 / 20.0 * 5.2;
+                pts.push(c + Vec2::new(6.5 * t.cos(), 6.5 * t.sin()));
+            }
+            let end = *pts.last().unwrap();
+            p.add(egui::Shape::line(pts, thin));
+            let t = -0.35 + 5.2f32;
+            let tangent = Vec2::new(-t.sin(), t.cos());
+            let normal = Vec2::new(t.cos(), t.sin());
+            p.line_segment([end, end - tangent * 3.5 + normal * 2.5], thin);
+            p.line_segment([end, end - tangent * 3.5 - normal * 2.5], thin);
+        }
+        Ic::Find => {
+            p.circle_stroke(c + Vec2::new(-1.5, -1.5), 5.0, thin);
+            p.line_segment([c + Vec2::new(2.2, 2.2), c + Vec2::new(7.0, 7.0)], Stroke::new(1.8, col));
+        }
+        Ic::QuickLook => {
+            poly(p, c, &[(-5.5, -7.5), (2.0, -7.5), (5.5, -4.0), (5.5, 7.5), (-5.5, 7.5)], true, thin);
+            p.circle_stroke(c + Vec2::new(-0.5, 0.5), 2.8, Stroke::new(1.1, col));
+            p.line_segment([c + Vec2::new(1.5, 2.5), c + Vec2::new(3.5, 4.5)], Stroke::new(1.3, col));
+        }
+        Ic::CopyOther => {
+            p.rect_stroke(Rect::from_center_size(c + Vec2::new(-2.0, -2.0), Vec2::new(10.0, 10.0)), CornerRadius::same(2), thin, StrokeKind::Middle);
+            p.rect_filled(Rect::from_center_size(c + Vec2::new(2.5, 2.5), Vec2::new(10.0, 10.0)), CornerRadius::same(2), TOOLBAR_BG);
+            p.rect_stroke(Rect::from_center_size(c + Vec2::new(2.5, 2.5), Vec2::new(10.0, 10.0)), CornerRadius::same(2), thin, StrokeKind::Middle);
+        }
+        Ic::MoveOther => {
+            p.line_segment([c + Vec2::new(-7.0, 0.0), c + Vec2::new(4.0, 0.0)], thin);
+            poly(p, c, &[(0.5, -3.5), (4.0, 0.0), (0.5, 3.5)], false, thin);
+            p.line_segment([c + Vec2::new(7.0, -6.0), c + Vec2::new(7.0, 6.0)], thin);
+        }
+        Ic::Swap => {
+            p.line_segment([c + Vec2::new(-3.0, 6.5), c + Vec2::new(-3.0, -6.0)], thin);
+            poly(p, c, &[(-6.0, -3.0), (-3.0, -6.5), (0.0, -3.0)], false, thin);
+            p.line_segment([c + Vec2::new(3.0, -6.5), c + Vec2::new(3.0, 6.0)], thin);
+            poly(p, c, &[(0.0, 3.0), (3.0, 6.5), (6.0, 3.0)], false, thin);
+        }
+        Ic::Up => {
+            p.line_segment([c + Vec2::new(0.0, 6.5), c + Vec2::new(0.0, -6.0)], thin);
+            poly(p, c, &[(-4.5, -1.5), (0.0, -6.5), (4.5, -1.5)], false, thin);
+        }
+        Ic::NewTab => {
+            p.rect_stroke(r(16.0, 13.0), CornerRadius::same(2), thin, StrokeKind::Middle);
+            p.line_segment([c + Vec2::new(0.0, -3.5), c + Vec2::new(0.0, 3.5)], thin);
+            p.line_segment([c + Vec2::new(-3.5, 0.0), c + Vec2::new(3.5, 0.0)], thin);
+        }
+        Ic::Workspace => {
+            // a window with a title strip and two panes
+            p.rect_stroke(r(16.0, 15.0), CornerRadius::same(3), thin, StrokeKind::Middle);
+            p.line_segment([c + Vec2::new(-8.0, -3.0), c + Vec2::new(8.0, -3.0)], thin);
+            p.line_segment([c + Vec2::new(0.0, -3.0), c + Vec2::new(0.0, 7.5)], thin);
+        }
+        Ic::Home => {
+            poly(p, c, &[(-8.0, -0.5), (0.0, -7.5), (8.0, -0.5)], false, thin);
+            poly(p, c, &[(-5.5, -2.5), (-5.5, 6.5), (5.5, 6.5), (5.5, -2.5)], false, thin);
+            p.rect_stroke(Rect::from_min_max(c + Vec2::new(-1.8, 1.5), c + Vec2::new(1.8, 6.5)), CornerRadius::ZERO, Stroke::new(1.0, col), StrokeKind::Middle);
+        }
+        Ic::Desktop => {
+            p.rect_stroke(Rect::from_center_size(c + Vec2::new(0.0, -1.5), Vec2::new(16.0, 10.5)), CornerRadius::same(2), thin, StrokeKind::Middle);
+            p.line_segment([c + Vec2::new(-3.5, 6.8), c + Vec2::new(3.5, 6.8)], thin);
+            p.line_segment([c + Vec2::new(0.0, 3.8), c + Vec2::new(0.0, 6.8)], thin);
+        }
+        Ic::Doc => {
+            poly(p, c, &[(-5.5, -7.5), (2.0, -7.5), (5.5, -4.0), (5.5, 7.5), (-5.5, 7.5)], true, thin);
+            poly(p, c, &[(2.0, -7.5), (2.0, -4.0), (5.5, -4.0)], false, Stroke::new(1.0, col));
+            for y in [-0.5f32, 2.5] {
+                p.line_segment([c + Vec2::new(-3.0, y), c + Vec2::new(3.0, y)], Stroke::new(1.0, col));
+            }
+        }
+        Ic::Download => {
+            p.circle_stroke(c, 7.5, thin);
+            p.line_segment([c + Vec2::new(0.0, -4.0), c + Vec2::new(0.0, 3.5)], thin);
+            poly(p, c, &[(-3.2, 0.8), (0.0, 4.0), (3.2, 0.8)], false, thin);
+        }
+        Ic::Apps => {
+            p.rect_stroke(r(15.0, 15.0), CornerRadius::same(4), thin, StrokeKind::Middle);
+            poly(p, c, &[(-3.5, 4.0), (0.0, -4.0), (3.5, 4.0)], false, Stroke::new(1.3, col));
+            p.line_segment([c + Vec2::new(-4.8, 1.5), c + Vec2::new(4.8, 1.5)], Stroke::new(1.1, col));
+        }
+        Ic::Disk => {
+            p.rect_stroke(r(16.0, 10.0), CornerRadius::same(2), thin, StrokeKind::Middle);
+            p.circle_filled(c + Vec2::new(5.0, 2.0), 1.1, col);
+            p.line_segment([c + Vec2::new(-8.0, -1.0), c + Vec2::new(8.0, -1.0)], Stroke::new(1.0, col.gamma_multiply(0.5)));
+        }
+    }
+}
+
+fn paint_folder(p: &egui::Painter, c: Pos2, light: bool) {
+    paint_folder_sized(p, c, 1.0, light);
+}
+
+/// Finder's blue folder.
+fn paint_folder_sized(p: &egui::Painter, c: Pos2, k: f32, light: bool) {
+    let (back, front) = if light { (Color32::from_rgb(0xC4, 0xE0, 0xFA), Color32::from_rgb(0xDD, 0xEE, 0xFD)) } else { (FOLDER_BACK, FOLDER_FRONT) };
+    let body = Rect::from_center_size(c + Vec2::new(0.0, 0.5 * k), Vec2::new(17.0, 12.5) * k);
+    let tab = Rect::from_min_size(body.min - Vec2::new(0.0, 2.0 * k), Vec2::new(7.5, 4.0) * k);
     let r = (k * 1.5).round().clamp(1.0, 6.0) as u8;
-    p.rect_filled(tab, CornerRadius::same(r), color.gamma_multiply(0.85));
-    p.rect_filled(body, CornerRadius::same(r + 1), color);
+    p.rect_filled(tab, CornerRadius::same(r), back);
+    p.rect_filled(body, CornerRadius::same(r + 1), back);
+    let front_r = Rect::from_min_max(Pos2::new(body.left(), body.top() + 2.2 * k), body.max);
+    p.rect_filled(front_r, CornerRadius::same(r + 1), front);
 }
 
 fn paint_file(p: &egui::Painter, c: Pos2) {
-    let r = Rect::from_center_size(c, Vec2::new(12.0, 15.0));
-    p.rect(r, CornerRadius::same(1), Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0xA8, 0xA8, 0xAE)), StrokeKind::Inside);
-    for k in 0..3 {
-        let y = r.top() + 5.0 + k as f32 * 3.0;
-        p.line_segment(
-            [Pos2::new(r.left() + 3.0, y), Pos2::new(r.right() - 3.0, y)],
-            Stroke::new(1.0, Color32::from_rgb(0xCC, 0xCC, 0xD2)),
-        );
-    }
+    let r = Rect::from_center_size(c, Vec2::new(13.0, 16.0));
+    let fold = 4.0;
+    let pts = vec![r.left_top(), Pos2::new(r.right() - fold, r.top()), Pos2::new(r.right(), r.top() + fold), r.right_bottom(), r.left_bottom()];
+    p.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0xB0, 0xB0, 0xB6))));
+    p.line_segment([Pos2::new(r.right() - fold, r.top()), Pos2::new(r.right() - fold, r.top() + fold)], Stroke::new(1.0, Color32::from_rgb(0xB0, 0xB0, 0xB6)));
+    p.line_segment([Pos2::new(r.right() - fold, r.top() + fold), Pos2::new(r.right(), r.top() + fold)], Stroke::new(1.0, Color32::from_rgb(0xB0, 0xB0, 0xB6)));
 }
 
 /// A big document icon with the file's extension on it (icon view).
 fn paint_file_big(p: &egui::Painter, c: Pos2, name: &str) {
-    let r = Rect::from_center_size(c, Vec2::new(34.0, 44.0));
+    let r = Rect::from_center_size(c, Vec2::new(36.0, 46.0));
     let fold = 10.0;
-    let pts = vec![
-        r.left_top(),
-        Pos2::new(r.right() - fold, r.top()),
-        Pos2::new(r.right(), r.top() + fold),
-        r.right_bottom(),
-        r.left_bottom(),
-    ];
-    p.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0xA8, 0xA8, 0xAE))));
+    let pts = vec![r.left_top(), Pos2::new(r.right() - fold, r.top()), Pos2::new(r.right(), r.top() + fold), r.right_bottom(), r.left_bottom()];
+    p.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0xB0, 0xB0, 0xB6))));
     p.add(egui::Shape::convex_polygon(
         vec![Pos2::new(r.right() - fold, r.top()), Pos2::new(r.right(), r.top() + fold), Pos2::new(r.right() - fold, r.top() + fold)],
-        Color32::from_rgb(0xE4, 0xE4, 0xE8),
-        Stroke::new(1.0, Color32::from_rgb(0xA8, 0xA8, 0xAE)),
+        Color32::from_rgb(0xEC, 0xEC, 0xF0),
+        Stroke::new(1.0, Color32::from_rgb(0xB0, 0xB0, 0xB6)),
     ));
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_uppercase()).filter(|e| e.len() <= 5).unwrap_or_default();
     if !ext.is_empty() {
-        let band = Rect::from_min_size(Pos2::new(r.left() + 3.0, r.bottom() - 15.0), Vec2::new(r.width() - 6.0, 11.0));
-        p.rect_filled(band, CornerRadius::same(2), Color32::from_rgb(0x8A, 0x8F, 0x9A));
-        p.text(band.center(), Align2::CENTER_CENTER, ext, FontId::proportional(8.0), Color32::WHITE);
-    } else {
-        for k in 0..4 {
-            let y = r.top() + 14.0 + k as f32 * 5.0;
-            p.line_segment([Pos2::new(r.left() + 6.0, y), Pos2::new(r.right() - 6.0, y)], Stroke::new(1.0, Color32::from_rgb(0xCC, 0xCC, 0xD2)));
-        }
+        p.text(Pos2::new(r.center().x, r.bottom() - 10.0), Align2::CENTER_CENTER, ext, FontId::proportional(9.0), Color32::from_rgb(0x7A, 0x7F, 0x8A));
     }
 }
 
@@ -186,48 +452,19 @@ fn paint_tags(p: &egui::Painter, mut x: f32, y: f32, tags: &[String]) -> f32 {
 }
 
 fn paint_badge(p: &egui::Painter, c: Pos2, text: &str, color: Color32) {
-    let r = Rect::from_center_size(c, Vec2::new(30.0, 15.0));
+    let r = Rect::from_center_size(c, Vec2::new(30.0, 14.0));
     p.rect_filled(r, CornerRadius::same(4), color);
     p.text(c, Align2::CENTER_CENTER, text, FontId::proportional(8.5), Color32::WHITE);
 }
 
-fn paint_disk(p: &egui::Painter, c: Pos2) {
-    let r = Rect::from_center_size(c, Vec2::new(16.0, 11.0));
-    p.rect_filled(r, CornerRadius::same(2), Color32::from_rgb(0x9A, 0x9A, 0xA2));
-    p.circle_filled(Pos2::new(r.right() - 4.0, r.bottom() - 3.5), 1.3, Color32::from_rgb(0x6E, 0xE0, 0x7A));
+fn sort_arrow(p: &egui::Painter, c: Pos2, asc: bool, col: Color32) {
+    let pts = if asc { [(-3.5, 1.5), (0.0, -2.0), (3.5, 1.5)] } else { [(-3.5, -1.5), (0.0, 2.0), (3.5, -1.5)] };
+    poly(p, c, &pts, false, Stroke::new(1.3, col));
 }
 
-fn sidebar_row(ui: &mut egui::Ui, selected: bool, label: &str, hint: &str, icon: impl FnOnce(&egui::Painter, Pos2)) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
-    let painter = ui.painter_at(rect);
-    let pill = rect.shrink2(Vec2::new(6.0, 1.0));
-    if selected {
-        painter.rect_filled(pill, CornerRadius::same(5), Color32::from_rgb(0xCF, 0xCF, 0xD6));
-    } else if resp.hovered() {
-        painter.rect_filled(pill, CornerRadius::same(5), Color32::from_rgb(0xDA, 0xDA, 0xE0));
-    }
-    icon(&painter, Pos2::new(rect.left() + 28.0, rect.center().y));
-    let right = if hint.is_empty() { rect.right() - 4.0 } else { rect.right() - 44.0 };
-    painter.with_clip_rect(Rect::from_x_y_ranges(rect.left()..=right, rect.y_range())).text(
-        Pos2::new(rect.left() + 50.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.0),
-        TEXT,
-    );
-    if !hint.is_empty() {
-        painter.text(Pos2::new(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, hint, FontId::proportional(10.5), TEXT_DIM);
-    }
-    resp
-}
-
-fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new(text).size(11.0).strong().color(SECTION));
-    });
-    ui.add_space(2.0);
+fn chevron(p: &egui::Painter, c: Pos2, open: bool, col: Color32) {
+    let pts = if open { [(-3.0, -1.5), (0.0, 1.5), (3.0, -1.5)] } else { [(-1.5, -3.0), (1.5, 0.0), (-1.5, 3.0)] };
+    poly(p, c, &pts, false, Stroke::new(1.4, col));
 }
 
 /// Something the user did in this frame, carried out after drawing.
@@ -249,22 +486,29 @@ enum Cmd {
     PinTab(usize),
     NewTab,
     NeedApps(String),
+    StartDrag(String),
+    StartMarquee(Pos2),
+    /// Moves the border on the left of column `right` by `dx`.
+    ResizeCol { left: Option<usize>, right: usize, dx: f32, name_room: f32 },
+    PathNewTab(String, bool),
+    PathFavorite(String),
+    CopyText(String),
+    PathTerminal(String),
+    OpenFolderTab(String, bool),
+    Back,
+    Forward,
+    TabDrag(u64),
 }
 
 /// A menu entry for an action: title, shortcut, check mark, greyed out when unavailable.
 fn act_button(ui: &mut egui::Ui, app: &App, a: Action, cmds: &mut Vec<Cmd>) {
-    let label = match a {
-        Action::Undo => app.undo_label(),
-        Action::Redo => app.redo_label(),
-        Action::PinTab if app.checked(a) == Some(true) => "Unpin Tab".into(),
-        _ => a.label().to_string(),
-    };
+    let label = app.menu_label(a);
     let label = match app.checked(a) {
         Some(true) if a != Action::PinTab => format!("✔ {label}"),
         Some(false) if a != Action::PinTab => format!("    {label}"),
         _ => label,
     };
-    let b = egui::Button::new(label).shortcut_text(a.shortcut());
+    let b = egui::Button::new(label).shortcut_text(app.shortcut(a));
     if ui.add_enabled(app.enabled(a), b).clicked() {
         cmds.push(Cmd::Act(a));
         ui.close();
@@ -273,7 +517,7 @@ fn act_button(ui: &mut egui::Ui, app: &App, a: Action, cmds: &mut Vec<Cmd>) {
 
 /// The right-click menu of a file or folder.
 fn entry_menu(ui: &mut egui::Ui, app: &App, e: &Entry, local_like: bool, cmds: &mut Vec<Cmd>) {
-    ui.set_min_width(230.0);
+    ui.set_min_width(240.0);
     use Action::*;
     act_button(ui, app, Open, cmds);
     if !e.is_dir {
@@ -296,18 +540,27 @@ fn entry_menu(ui: &mut egui::Ui, app: &App, e: &Entry, local_like: bool, cmds: &
                 ui.label(egui::RichText::new("Looking for apps…").color(TEXT_DIM));
             }
         });
+    } else {
+        act_button(ui, app, OpenInNewTab, cmds);
     }
-    act_button(ui, app, QuickLook, cmds);
     act_button(ui, app, OpenInOtherPane, cmds);
+    ui.separator();
+    act_button(ui, app, QuickLook, cmds);
+    act_button(ui, app, GetInfo, cmds);
+    act_button(ui, app, Rename, cmds);
+    act_button(ui, app, Duplicate, cmds);
+    if local_like {
+        act_button(ui, app, MakeAlias, cmds);
+    }
+    act_button(ui, app, MakeSymlink, cmds);
+    ui.separator();
+    act_button(ui, app, Cut, cmds);
+    act_button(ui, app, Copy, cmds);
+    act_button(ui, app, Paste, cmds);
     ui.separator();
     act_button(ui, app, CopyToOther, cmds);
     act_button(ui, app, MoveToOther, cmds);
     ui.separator();
-    act_button(ui, app, GetInfo, cmds);
-    act_button(ui, app, Rename, cmds);
-    act_button(ui, app, Duplicate, cmds);
-    act_button(ui, app, MakeAlias, cmds);
-    act_button(ui, app, MakeSymlink, cmds);
     if local_like {
         ui.menu_button("Tags", |ui| {
             for t in crate::mac::TAG_COLORS {
@@ -325,8 +578,8 @@ fn entry_menu(ui: &mut egui::Ui, app: &App, e: &Entry, local_like: bool, cmds: &
     }
     if e.is_dir {
         act_button(ui, app, CalcSize, cmds);
+        act_button(ui, app, AddToFavorites, cmds);
     }
-    ui.separator();
     act_button(ui, app, CopyPath, cmds);
     act_button(ui, app, RevealInFinder, cmds);
     act_button(ui, app, OpenInTerminal, cmds);
@@ -344,355 +597,677 @@ fn background_menu(ui: &mut egui::Ui, app: &App, cmds: &mut Vec<Cmd>) {
         act_button(ui, app, a, cmds);
     }
     ui.separator();
+    act_button(ui, app, Paste, cmds);
+    ui.separator();
     for a in [AsList, AsIcons, AsColumns] {
         act_button(ui, app, a, cmds);
     }
     ui.separator();
-    for a in [SelectAll, QuickSelect, Refresh, CalcSize, GetInfo, OpenInTerminal, SyncTo] {
+    for a in [SelectAll, QuickSelect, Refresh, CalcSize, GetInfo, AddToFavorites, OpenInTerminal, SyncTo] {
         act_button(ui, app, a, cmds);
     }
 }
 
-// ------------------------------------------------------------------ menu bar, toolbar, sidebar
+// ------------------------------------------------------------------ toolbar
+
+/// What the toolbar can show (Customize Toolbar…): id, title.
+pub const TOOL_ITEMS: [(&str, &str); 22] = [
+    ("view", "View: List, Icons, Columns"),
+    ("layout", "Pane Layout"),
+    ("newfolder", "New Folder"),
+    ("info", "Get Info"),
+    ("trash", "Move to Trash"),
+    ("terminal", "Open in Terminal"),
+    ("connect", "Connect to Server"),
+    ("hidden", "Show Hidden Files"),
+    ("mirror", "Mirror"),
+    ("sync", "Sync to…"),
+    ("refresh", "Refresh"),
+    ("find", "Find"),
+    ("quicklook", "Quick Look"),
+    ("copy", "Copy to Other Pane"),
+    ("move", "Move to Other Pane"),
+    ("swap", "Swap Panes"),
+    ("up", "Enclosing Folder"),
+    ("home", "Home"),
+    ("newtab", "New Tab"),
+    ("sidebar", "Show or Hide Sidebar"),
+    ("workspace", "Save Workspace"),
+    ("space", "Space (new group)"),
+];
+
+pub fn tool_title(id: &str) -> String {
+    TOOL_ITEMS.iter().find(|(x, _)| *x == id).map(|(_, t)| t.to_string()).unwrap_or_else(|| id.to_string())
+}
+
+/// Draws one toolbar item (one button, or three for "view" and "layout").
+fn tool_item(ui: &mut egui::Ui, app: &App, id: &str, tip: &dyn Fn(Action, &str) -> String, cmds: &mut Vec<Cmd>) {
+    let a = app.active;
+    let s = &app.settings;
+    let mut one = |ui: &mut egui::Ui, ic: Ic, act: Action, on: bool, t: &str| {
+        if tool_button(ui, ic, app.enabled(act), on, &tip(act, t), 34.0).clicked() {
+            cmds.push(Cmd::Act(act));
+        }
+    };
+    match id {
+        "view" => {
+            let view = app.panes[a].view;
+            one(ui, Ic::List, Action::AsList, view == ViewMode::List, "as List");
+            one(ui, Ic::Grid, Action::AsIcons, view == ViewMode::Icons, "as Icons");
+            one(ui, Ic::Columns, Action::AsColumns, view == ViewMode::Columns, "as Columns");
+        }
+        "layout" => {
+            one(ui, Ic::SplitV, Action::SideBySide, !s.single_pane && s.split == Split::Vertical, "Panes Side by Side");
+            one(ui, Ic::SplitH, Action::TopBottom, !s.single_pane && s.split == Split::Horizontal, "Panes Top and Bottom");
+            one(ui, Ic::Single, Action::SinglePane, s.single_pane, "Single Pane");
+        }
+        "newfolder" => one(ui, Ic::FolderPlus, Action::NewFolder, false, "New Folder"),
+        "info" => one(ui, Ic::Info, Action::GetInfo, false, "Get Info"),
+        "trash" => {
+            if app.panes[a].local_like() {
+                one(ui, Ic::Trash, Action::MoveToTrash, false, "Move to Trash");
+            } else {
+                one(ui, Ic::Trash, Action::DeleteNow, false, "Delete");
+            }
+        }
+        "terminal" => {
+            let term = format!("Open in {}", if s.terminal.trim().is_empty() { "Terminal" } else { s.terminal.trim() });
+            one(ui, Ic::Terminal, Action::OpenInTerminal, false, &term);
+        }
+        "connect" => one(ui, Ic::Globe, Action::Connect, false, "Connect to Server"),
+        "hidden" => one(ui, Ic::Eye, Action::ShowHidden, s.show_hidden, "Show Hidden Files"),
+        "mirror" => one(ui, Ic::Mirror, Action::SyncBrowsing, app.sync_browsing, "Mirror: the other pane follows into the matching folders"),
+        "sync" => one(ui, Ic::Sync, Action::SyncTo, false, "Sync to… the other pane"),
+        "refresh" => one(ui, Ic::Refresh, Action::Refresh, false, "Refresh"),
+        "find" => one(ui, Ic::Find, Action::Find, false, "Find"),
+        "quicklook" => one(ui, Ic::QuickLook, Action::QuickLook, false, "Quick Look"),
+        "copy" => one(ui, Ic::CopyOther, Action::CopyToOther, false, "Copy to Other Pane"),
+        "move" => one(ui, Ic::MoveOther, Action::MoveToOther, false, "Move to Other Pane"),
+        "swap" => one(ui, Ic::Swap, Action::SwapPanes, false, "Swap Panes"),
+        "up" => one(ui, Ic::Up, Action::Up, false, "Enclosing Folder"),
+        "home" => one(ui, Ic::Home, Action::Home, false, "Home"),
+        "newtab" => one(ui, Ic::NewTab, Action::NewTab, false, "New Tab"),
+        "sidebar" => one(ui, Ic::Sidebar, Action::ToggleSidebar, !s.sidebar_hidden, "Show or Hide Sidebar"),
+        "workspace" => one(ui, Ic::Workspace, Action::SaveWorkspace, false, "Save Workspace"),
+        _ => {}
+    }
+}
+
+/// A toolbar button: an icon in a capsule. Returns the click.
+fn tool_button(ui: &mut egui::Ui, ic: Ic, enabled: bool, on: bool, tip: &str, w: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect.shrink(2.0), CornerRadius::same(7), Color32::from_rgb(0xE4, 0xE4, 0xE8));
+    } else if enabled && resp.hovered() {
+        p.rect_filled(rect.shrink(2.0), CornerRadius::same(7), Color32::from_rgb(0xEE, 0xEE, 0xF1));
+    }
+    let col = if !enabled { Color32::from_rgb(0xBC, 0xBC, 0xC0) } else if on { TEXT } else { TOOL_ICON };
+    icon(p, rect.center(), ic, col);
+    resp.on_hover_text(tip)
+}
+
+/// A rounded group behind several toolbar buttons.
+fn capsule(ui: &mut egui::Ui, n: usize, w: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let size = Vec2::new(n as f32 * w + 8.0, 34.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(rect, CornerRadius::same(17), Color32::WHITE, Stroke::new(1.0, Color32::from_rgb(0xE3, 0xE3, 0xE6)), StrokeKind::Inside);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(4.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.spacing_mut().item_spacing.x = 0.0;
+    add(&mut child);
+}
 
 impl App {
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        let mut cmds = Vec::new();
-        let mut open_ws: Option<usize> = None;
-        let mut delete_ws: Option<usize> = None;
-        let mut connect_fav: Option<Favorite> = None;
-        egui::MenuBar::new().ui(ui, |ui| {
-            use Action::*;
-            let app: &App = self;
-            ui.menu_button("File", |ui| {
-                for a in [NewTab, CloseTab, PinTab] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [NewFolder, NewFile, Open, QuickLook, GetInfo] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [Duplicate, MakeAlias, MakeSymlink, Rename, MultiRename] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [MoveToTrash, DeleteNow, EmptyTrash] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [Connect, Disconnect, Settings] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-            });
-            ui.menu_button("Edit", |ui| {
-                for a in [Undo, Redo] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [SelectAll, InvertSelection, QuickSelect, CopyPath] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [CopyToOther, MoveToOther, SyncTo] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                act_button(ui, app, Find, &mut cmds);
-            });
-            ui.menu_button("View", |ui| {
-                for a in [AsList, AsIcons, AsColumns] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [ShowHidden, CalcSize, AutoSizes, SyncBrowsing, Refresh] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-            });
-            ui.menu_button("Go", |ui| {
-                for a in [Back, Forward, Up, Home] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [GoToFolder, QuickOpen] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [SwitchPane, OpenInOtherPane, SwapPanes, ClonePane, NextTab, PrevTab] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-                ui.separator();
-                for a in [OpenInTerminal, RevealInFinder] {
-                    act_button(ui, app, a, &mut cmds);
-                }
-            });
-            ui.menu_button("Favorites", |ui| {
-                ui.set_min_width(220.0);
-                act_button(ui, app, Connect, &mut cmds);
-                if !app.favorites.is_empty() {
-                    ui.separator();
-                }
-                let mut groups: Vec<String> = app.favorites.iter().map(|f| f.group.clone()).collect();
-                groups.sort();
-                groups.dedup();
-                for g in groups {
-                    let favs: Vec<&Favorite> = app.favorites.iter().filter(|f| f.group == g).collect();
-                    let mut show = |ui: &mut egui::Ui| {
-                        for f in &favs {
-                            let hint = if f.shortcut > 0 { format!("⌃⌘{}", f.shortcut) } else { String::new() };
-                            if ui.add(egui::Button::new(f.display_name()).shortcut_text(hint)).clicked() {
-                                connect_fav = Some((*f).clone());
-                                ui.close();
-                            }
-                        }
-                    };
-                    if g.is_empty() {
-                        show(ui);
-                    } else {
-                        ui.menu_button(g.as_str(), show);
-                    }
-                }
-            });
-            ui.menu_button("Workspaces", |ui| {
-                ui.set_min_width(220.0);
-                act_button(ui, app, SaveWorkspace, &mut cmds);
-                if !app.workspaces.is_empty() {
-                    ui.separator();
-                    for (i, w) in app.workspaces.iter().enumerate() {
-                        if ui.button(&w.name).clicked() {
-                            open_ws = Some(i);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    ui.menu_button("Delete Workspace", |ui| {
-                        for (i, w) in app.workspaces.iter().enumerate() {
-                            if ui.button(&w.name).clicked() {
-                                delete_ws = Some(i);
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-            });
-        });
-        if let Some(i) = open_ws {
-            if let Some(w) = self.workspaces.get(i).cloned() {
-                self.open_workspace(&w);
-            }
-        }
-        if let Some(i) = delete_ws {
-            self.workspaces.remove(i);
-            crate::settings::save_workspaces(&self.workspaces);
-        }
-        if let Some(f) = connect_fav {
-            let a = self.active;
-            self.connect_favorite(a, f);
-        }
-        self.apply(cmds, self.active);
-    }
-
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let a = self.active;
-        let cmds = std::cell::RefCell::new(Vec::new());
-        ui.horizontal_centered(|ui| {
-            ui.add_space(8.0);
-            let app: &App = self;
-            let tool = |ui: &mut egui::Ui, text: &str, act: Action, tip: &str| {
-                let hint = if act.shortcut().is_empty() { tip.to_string() } else { format!("{tip}  {}", act.shortcut()) };
-                if ui.add_enabled(app.enabled(act), egui::Button::new(text)).on_hover_text(hint).clicked() {
-                    cmds.borrow_mut().push(Cmd::Act(act));
-                }
-            };
-            tool(ui, "⏴", Action::Back, "Back");
-            tool(ui, "⏵", Action::Forward, "Forward");
-            tool(ui, "⏶", Action::Up, "Enclosing folder");
-            tool(ui, "⟳", Action::Refresh, "Refresh");
-            ui.separator();
-            let connect = egui::Button::new(egui::RichText::new("🔗 Connect").color(Color32::WHITE)).fill(ACCENT);
-            if ui.add(connect).on_hover_text("Connect to an FTP, SFTP, WebDAV or SMB server  ⌘K").clicked() {
-                cmds.borrow_mut().push(Cmd::Act(Action::Connect));
+        let full = ui.max_rect();
+        // the empty parts of the toolbar move the window, like a title bar
+        let drag = ui.interact(full, ui.scope_id().with("titlebar"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
+        let mut cmds: Vec<Cmd> = Vec::new();
+        drag.context_menu(|ui| {
+            if ui.button("Customize Toolbar…").clicked() {
+                cmds.push(Cmd::Act(Action::CustomizeToolbar));
+                ui.close();
             }
-            ui.separator();
-            let arrow = if a == 0 { "➡" } else { "⬅" };
-            tool(ui, "＋ Folder", Action::NewFolder, "New folder");
-            tool(ui, &format!("{arrow} Copy"), Action::CopyToOther, "Copy to the other pane");
-            tool(ui, &format!("{arrow} Move"), Action::MoveToOther, "Move to the other pane");
-            tool(ui, "✏ Rename", Action::Rename, "Rename (several items: multi-rename)");
-            let trash = if app.panes[a].local_like() { Action::MoveToTrash } else { Action::DeleteNow };
-            tool(ui, "🗑", trash, if trash == Action::MoveToTrash { "Move to Trash" } else { "Delete" });
-            ui.separator();
-            // view mode, like a segmented control
-            let view = app.panes[a].view;
-            for (label, act, v, tip) in [
-                ("☰", Action::AsList, ViewMode::List, "as List"),
-                ("⊞", Action::AsIcons, ViewMode::Icons, "as Icons"),
-                ("▥", Action::AsColumns, ViewMode::Columns, "as Columns"),
-            ] {
-                if ui.selectable_label(view == v, label).on_hover_text(format!("{tip}  {}", act.shortcut())).clicked() {
-                    cmds.borrow_mut().push(Cmd::Act(act));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("🔍 Filter").desired_width(150.0));
-                if ui.selectable_label(self.settings.show_hidden, "👁").on_hover_text("Show hidden files  ⇧⌘.").clicked() {
-                    cmds.borrow_mut().push(Cmd::Act(Action::ShowHidden));
-                }
-                if ui
-                    .selectable_label(self.sync_browsing, "⇆ Sync")
-                    .on_hover_text("Sync Browsing: the other pane follows into matching folders  ⇧⌘B")
-                    .clicked()
-                {
-                    cmds.borrow_mut().push(Cmd::Act(Action::SyncBrowsing));
-                }
-            });
         });
-        self.apply(cmds.into_inner(), a);
+        let left_pad = if self.settings.sidebar_hidden { TRAFFIC_W } else { 10.0 };
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(full.shrink2(Vec2::new(0.0, 9.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let ui = &mut child;
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add_space(left_pad);
+        let mut filter = std::mem::take(&mut self.filter);
+        let app: &App = self;
+        let tip = |act: Action, t: &str| {
+            let k = app.shortcut(act);
+            if k.is_empty() { t.to_string() } else { format!("{t}  {k}") }
+        };
+        if app.settings.sidebar_hidden && tool_button(ui, Ic::Sidebar, true, false, &tip(Action::ToggleSidebar, "Show Sidebar"), 34.0).clicked() {
+            cmds.push(Cmd::Act(Action::ToggleSidebar));
+        }
+        capsule(ui, 2, 32.0, |ui| {
+            if tool_button(ui, Ic::Back, app.enabled(Action::Back), false, &tip(Action::Back, "Back"), 32.0).clicked() {
+                cmds.push(Cmd::Act(Action::Back));
+            }
+            if tool_button(ui, Ic::Forward, app.enabled(Action::Forward), false, &tip(Action::Forward, "Forward"), 32.0).clicked() {
+                cmds.push(Cmd::Act(Action::Forward));
+            }
+        });
+        ui.add_space(4.0);
+        // the person's choice of buttons, in groups split by "space"
+        let mut groups: Vec<Vec<&str>> = vec![Vec::new()];
+        for id in &app.settings.toolbar {
+            if id == "space" {
+                groups.push(Vec::new());
+            } else if TOOL_ITEMS.iter().any(|(x, _)| x == id) {
+                groups.last_mut().unwrap().push(id.as_str());
+            }
+        }
+        groups.retain(|g| !g.is_empty());
+        let group_w = |g: &Vec<&str>| g.iter().map(|id| if matches!(*id, "view" | "layout") { 3.0 } else { 1.0 }).sum::<f32>() * 34.0 + 8.0;
+        // a narrow window leaves out the first groups, then narrows the filter: the title and
+        // the back/forward buttons keep their room
+        let room = ui.available_width() - 90.0;
+        let fixed = 12.0 + 20.0 + 8.0;
+        let mut first = 0;
+        let buttons_w = |from: usize| groups[from..].iter().map(|g| group_w(g) + 8.0).sum::<f32>();
+        while first < groups.len() && fixed + 100.0 + buttons_w(first) > room {
+            first += 1;
+        }
+        let search_w = (room - fixed - buttons_w(first)).clamp(100.0, 150.0);
+        let right_w = fixed + search_w + buttons_w(first);
+        let title = app.panes[a].tab_name();
+        let title_w = (ui.available_width() - right_w).max(0.0);
+        ui.allocate_ui_with_layout(Vec2::new(title_w, 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_max_width(title_w);
+            ui.add(egui::Label::new(egui::RichText::new(title).size(15.0).color(TEXT)).truncate().selectable(false));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_space(12.0);
+            let search = egui::TextEdit::singleline(&mut filter).hint_text("🔍 Filter").desired_width(search_w).margin(Vec2::new(10.0, 5.0));
+            ui.add(search);
+            for g in groups[first..].iter().rev() {
+                let n: usize = g.iter().map(|id| if matches!(*id, "view" | "layout") { 3 } else { 1 }).sum();
+                capsule(ui, n, 34.0, |ui| {
+                    for id in g {
+                        tool_item(ui, app, id, &tip, &mut cmds);
+                    }
+                });
+            }
+        });
+        self.filter = filter;
+        self.apply(cmds, a);
     }
+
+    // -------------------------------------------------------------- sidebar
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let a = self.active;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let full = ui.max_rect();
+        // the strip under the traffic lights moves the window
+        let top = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_H - 8.0));
+        let drag = ui.interact(top, ui.scope_id().with("side-title"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        // the panel keeps its width only if something fills it
+        ui.expand_to_include_rect(full);
+        let list_rect = Rect::from_min_max(Pos2::new(full.left(), full.top() + TOOLBAR_H - 6.0), full.max);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        let ui = &mut child;
+        self.refresh_devices();
+        // rows drawn this frame, for reordering: (rect, group, item or None for the header)
+        let mut rows: Vec<(Rect, usize, Option<usize>)> = Vec::new();
+        // rows of the automatic lists (Workspaces, Locations): not places for items, but part
+        // of their group's height when groups are dragged around
+        let mut list_rows: Vec<(Rect, usize)> = Vec::new();
+        enum Do {
+            Open(usize, usize, Option<usize>),
+            OpenDevice(String, Option<usize>),
+            Toggle(usize),
+            Remove(usize, usize),
+            Rename(usize, usize),
+            RenameGroup(usize),
+            NewGroup,
+            DeleteGroup(usize),
+            EditServer(u64),
+            CopyText(String),
+            Reveal(String),
+            MoveTo(usize, usize, usize),
+            OpenWorkspace(usize),
+            UpdateWorkspace(usize),
+            RenameWorkspace(usize),
+            DeleteWorkspace(usize),
+            SaveWorkspace,
+        }
+        let mut todo: Vec<Do> = Vec::new();
+        let hover = self.drop_hover.clone();
+        let side_drag = self.side_drag;
+        // the background goes first, so the rows on top of it get the clicks
+        let rest = ui.interact(list_rect, ui.scope_id().with("side-bg"), Sense::click());
+        egui::ScrollArea::vertical().id_salt("sidebar-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            section_title(ui, "FAVORITES");
-            if self.favorites.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(egui::RichText::new("No saved servers yet.\nClick Connect to add one.").size(11.5).color(TEXT_DIM));
-                });
-                ui.add_space(4.0);
-            }
-            let mut groups: Vec<String> = self.favorites.iter().map(|f| f.group.clone()).filter(|g| !g.is_empty()).collect();
-            groups.sort_by_key(|g| g.to_lowercase());
-            groups.dedup();
-            let mut action: Option<(u8, Favorite, String)> = None;
-            let mut toggle_group: Option<String> = None;
-            let order: Vec<String> = std::iter::once(String::new()).chain(groups.iter().cloned()).collect();
-            for g in &order {
-                if !g.is_empty() {
-                    let collapsed = self.settings.collapsed_groups.contains(g);
-                    let resp = sidebar_row(ui, false, g, "", |p, c| {
-                        p.text(c + Vec2::new(-8.0, 0.0), Align2::CENTER_CENTER, if collapsed { "▸" } else { "▾" }, FontId::proportional(12.0), TEXT_DIM);
-                        paint_folder(p, c + Vec2::new(6.0, 0.0), Color32::from_rgb(0x9A, 0x9A, 0xA6));
-                    });
-                    if resp.clicked() {
-                        toggle_group = Some(g.clone());
-                    }
-                    if collapsed {
-                        continue;
-                    }
+            let app: &App = self;
+            let groups = &app.sidebar.groups;
+            for (gi, g) in groups.iter().enumerate() {
+                // header: the group's name; a chevron to fold it shows on hover
+                ui.add_space(if gi == 0 { 2.0 } else { 10.0 });
+                let (hr, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click_and_drag());
+                rows.push((hr, gi, None));
+                let p = ui.painter();
+                p.text(Pos2::new(hr.left() + 18.0, hr.center().y), Align2::LEFT_CENTER, &g.name, FontId::proportional(11.5), SECTION);
+                if hresp.hovered() || g.collapsed {
+                    chevron(p, Pos2::new(hr.right() - 18.0, hr.center().y), !g.collapsed, SECTION);
                 }
-                for f in self.favorites.iter().filter(|f| &f.group == g) {
-                    let current = self.panes[a].is_remote() && self.panes[a].title == f.display_name();
-                    let hint = if f.shortcut > 0 { format!("⌃⌘{}", f.shortcut) } else { String::new() };
-                    let indent = if g.is_empty() { 0.0 } else { 12.0 };
-                    let resp = sidebar_row(ui, current, &f.display_name(), &hint, |p, c| {
-                        paint_badge(p, c + Vec2::new(-3.0 + indent, 0.0), f.protocol.badge(), f.protocol.color())
-                    });
-                    let resp = resp.on_hover_text(format!("{} · {}@{}:{}", f.protocol.title(), f.username, f.host, f.port));
+                if hresp.clicked() {
+                    todo.push(Do::Toggle(gi));
+                }
+                if hresp.drag_started() {
+                    todo.push(Do::MoveTo(usize::MAX, gi, 0));
+                }
+                hresp.context_menu(|ui| {
+                    if ui.button(if g.collapsed { "Expand" } else { "Collapse" }).clicked() {
+                        todo.push(Do::Toggle(gi));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("New Group…").clicked() {
+                        todo.push(Do::NewGroup);
+                        ui.close();
+                    }
+                    if ui.button("Rename Group…").clicked() {
+                        todo.push(Do::RenameGroup(gi));
+                        ui.close();
+                    }
+                    if g.kind == GroupKind::Custom && ui.button("Remove Group").clicked() {
+                        todo.push(Do::DeleteGroup(gi));
+                        ui.close();
+                    }
+                });
+                if g.collapsed {
+                    continue;
+                }
+                if g.kind == GroupKind::Workspaces {
+                    for (wi, w) in app.workspaces.iter().enumerate() {
+                        let resp = side_row(ui, false, &w.name, "", |p, c| icon(p, c, Ic::Workspace, WORKSPACE_ICON));
+                        list_rows.push((resp.rect, gi));
+                        let tabs: usize = w.sides.iter().map(|s| s.len()).sum();
+                        let resp = resp.on_hover_text(format!("{tabs} tab{} · click to open", if tabs == 1 { "" } else { "s" }));
+                        if resp.clicked() {
+                            todo.push(Do::OpenWorkspace(wi));
+                        }
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(200.0);
+                            if ui.button("Open").clicked() {
+                                todo.push(Do::OpenWorkspace(wi));
+                                ui.close();
+                            }
+                            if ui.button("Update with Current Tabs").clicked() {
+                                todo.push(Do::UpdateWorkspace(wi));
+                                ui.close();
+                            }
+                            if ui.button("Rename…").clicked() {
+                                todo.push(Do::RenameWorkspace(wi));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Delete…").clicked() {
+                                todo.push(Do::DeleteWorkspace(wi));
+                                ui.close();
+                            }
+                        });
+                    }
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+                    list_rows.push((r, gi));
+                    let hint = "Save Current Tabs…";
+                    let col = if resp.hovered() { ACCENT } else { TEXT_DIM };
+                    ui.painter().text(Pos2::new(r.left() + 48.0, r.center().y), Align2::LEFT_CENTER, hint, FontId::proportional(11.5), col);
                     if resp.clicked() {
-                        action = Some((0, f.clone(), String::new()));
+                        todo.push(Do::SaveWorkspace);
+                    }
+                    continue;
+                }
+                if g.kind == GroupKind::Devices {
+                    for (name, path) in &app.devices {
+                        let current = !app.panes[a].is_remote() && !app.panes[a].blank && app.panes[a].path == *path;
+                        let resp = side_row(ui, current, name, "", |p, c| icon(p, c, Ic::Disk, SIDE_ICON));
+                        list_rows.push((resp.rect, gi));
+                        if resp.clicked() {
+                            let mods = ui.input(|i| i.modifiers);
+                            todo.push(Do::OpenDevice(path.clone(), mods.command.then_some(a)));
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Open in New Tab").clicked() {
+                                todo.push(Do::OpenDevice(path.clone(), Some(a)));
+                                ui.close();
+                            }
+                            if ui.button("Open in Other Pane").clicked() {
+                                todo.push(Do::OpenDevice(path.clone(), Some(1 - a)));
+                                ui.close();
+                            }
+                            if ui.button("Show in Finder").clicked() {
+                                todo.push(Do::Reveal(path.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                    if app.devices.is_empty() {
+                        let r = ui.label(egui::RichText::new("     No disks").size(11.5).color(TEXT_DIM)).rect;
+                        list_rows.push((r, gi));
+                    }
+                    continue;
+                }
+                if g.items.is_empty() {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+                    ui.painter().text(Pos2::new(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, "Drag folders here", FontId::proportional(11.5), TEXT_DIM);
+                    rows.push((r, gi, Some(0)));
+                }
+                for (ii, it) in g.items.iter().enumerate() {
+                    let pane = &app.panes[a];
+                    let (current, hint, ic) = match it {
+                        SItem::Folder { path, .. } => (!pane.is_remote() && !pane.blank && pane.path == *path, String::new(), folder_icon(path)),
+                        SItem::Server { fav } => {
+                            let f = app.favorites.iter().find(|f| f.id == *fav);
+                            let hint = f.filter(|f| f.shortcut > 0).map(|f| format!("⌃⌘{}", f.shortcut)).unwrap_or_default();
+                            (pane.server.as_ref().map(|s| s.id == *fav && pane.path == pane.home).unwrap_or(false), hint, Ic::Globe)
+                        }
+                        SItem::Remote { fav, path, .. } => (pane.server.as_ref().map(|s| s.id == *fav).unwrap_or(false) && pane.path == *path, String::new(), Ic::Folder),
+                    };
+                    let title = it.title(&app.favorites);
+                    let resp = side_row(ui, current, &title, &hint, |p, c| {
+                        icon(p, c, ic, SIDE_ICON);
+                        if let SItem::Remote { .. } = it {
+                            p.circle_filled(c + Vec2::new(6.0, 5.0), 3.0, Color32::from_rgb(0x2F, 0x9E, 0x5B));
+                        }
+                    });
+                    rows.push((resp.rect, gi, Some(ii)));
+                    if let Some(DropTarget::Sidebar { group, index }) = &hover {
+                        let _ = (group, index);
+                    }
+                    let tipt = match it {
+                        SItem::Folder { path, .. } => display_path(path),
+                        SItem::Server { fav } | SItem::Remote { fav, .. } => app
+                            .favorites
+                            .iter()
+                            .find(|f| f.id == *fav)
+                            .map(|f| {
+                                let user = if f.username.is_empty() { String::new() } else { format!("{}@", f.username) };
+                                let path = if let SItem::Remote { path, .. } = it { path.clone() } else { String::new() };
+                                format!("{} · {user}{}:{}{path}", f.protocol.title(), f.host, f.port)
+                            })
+                            .unwrap_or_default(),
+                    };
+                    let resp = resp.on_hover_text(tipt);
+                    if resp.clicked() {
+                        let mods = ui.input(|i| i.modifiers);
+                        todo.push(Do::Open(gi, ii, mods.command.then_some(a)));
+                    }
+                    if resp.drag_started() {
+                        todo.push(Do::MoveTo(gi, ii, usize::MAX));
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Connect in Left Pane").clicked() {
-                            action = Some((1, f.clone(), String::new()));
+                        ui.set_min_width(200.0);
+                        let is_server = matches!(it, SItem::Server { .. });
+                        if ui.button(if is_server { "Connect" } else { "Open" }).clicked() {
+                            todo.push(Do::Open(gi, ii, None));
                             ui.close();
                         }
-                        if ui.button("Connect in Right Pane").clicked() {
-                            action = Some((2, f.clone(), String::new()));
+                        if !is_server && ui.button("Open in New Tab").clicked() {
+                            todo.push(Do::Open(gi, ii, Some(a)));
+                            ui.close();
+                        }
+                        if ui.button(if is_server { "Connect in Other Pane" } else { "Open in Other Pane" }).clicked() {
+                            todo.push(Do::Open(gi, ii, Some(1 - a)));
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Edit…").clicked() {
-                            action = Some((3, f.clone(), String::new()));
-                            ui.close();
-                        }
-                        ui.menu_button("Move to Group", |ui| {
-                            if ui.selectable_label(f.group.is_empty(), "No Group").clicked() {
-                                action = Some((5, f.clone(), String::new()));
-                                ui.close();
-                            }
-                            for other in &groups {
-                                if ui.selectable_label(&f.group == other, other.as_str()).clicked() {
-                                    action = Some((5, f.clone(), other.clone()));
+                        match it {
+                            SItem::Server { fav } => {
+                                if ui.button("Edit Server…").clicked() {
+                                    todo.push(Do::EditServer(*fav));
                                     ui.close();
                                 }
                             }
-                            ui.separator();
-                            ui.label(egui::RichText::new("New groups are made in Edit…").size(11.0).color(TEXT_DIM));
+                            SItem::Folder { path, .. } => {
+                                if ui.button("Rename…").clicked() {
+                                    todo.push(Do::Rename(gi, ii));
+                                    ui.close();
+                                }
+                                if ui.button("Copy Path").clicked() {
+                                    todo.push(Do::CopyText(path.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Show in Finder").clicked() {
+                                    todo.push(Do::Reveal(path.clone()));
+                                    ui.close();
+                                }
+                            }
+                            SItem::Remote { path, .. } => {
+                                if ui.button("Rename…").clicked() {
+                                    todo.push(Do::Rename(gi, ii));
+                                    ui.close();
+                                }
+                                if ui.button("Copy Path").clicked() {
+                                    todo.push(Do::CopyText(path.clone()));
+                                    ui.close();
+                                }
+                            }
+                        }
+                        ui.menu_button("Move to Group", |ui| {
+                            for (oi, og) in groups.iter().enumerate() {
+                                if !og.kind.holds_items() {
+                                    continue;
+                                }
+                                if ui.add_enabled(oi != gi, egui::Button::new(&og.name)).clicked() {
+                                    todo.push(Do::MoveTo(gi, ii, oi));
+                                    ui.close();
+                                }
+                            }
                         });
                         ui.separator();
-                        if ui.button("Remove from Favorites").clicked() {
-                            action = Some((4, f.clone(), String::new()));
+                        let rm = if is_server { "Remove Server…" } else { "Remove from Sidebar" };
+                        if ui.button(rm).clicked() {
+                            todo.push(Do::Remove(gi, ii));
                             ui.close();
                         }
                     });
                 }
             }
-            if let Some(g) = toggle_group {
-                let c = &mut self.settings.collapsed_groups;
-                if let Some(i) = c.iter().position(|x| x == &g) {
-                    c.remove(i);
-                } else {
-                    c.push(g);
-                }
-                self.settings_changed();
-            }
-            if let Some((what, f, group)) = action {
-                match what {
-                    0..=2 => {
-                        let pane = match what {
-                            1 => 0,
-                            2 => 1,
-                            _ => a,
-                        };
-                        self.connect_favorite(pane, f);
-                    }
-                    3 => self.open_connect(a, Some(&f)),
-                    5 => {
-                        if let Some(x) = self.favorites.iter_mut().find(|x| x.id == f.id) {
-                            x.group = group;
-                        }
-                        crate::favorites::save(&self.favorites);
-                    }
-                    _ => {
-                        crate::favorites::forget_password(&f);
-                        self.favorites.retain(|x| x.id != f.id);
-                        crate::favorites::save(&self.favorites);
-                    }
-                }
-            }
-
-            section_title(ui, "PLACES");
-            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-            let places: Vec<(&str, PathBuf)> = vec![
-                ("Home", home.clone()),
-                ("Desktop", home.join("Desktop")),
-                ("Documents", home.join("Documents")),
-                ("Downloads", home.join("Downloads")),
-                ("Applications", PathBuf::from("/Applications")),
-            ];
-            for (name, path) in places {
-                let ps = path.to_string_lossy().to_string();
-                let current = !self.panes[a].is_remote() && self.panes[a].path == ps;
-                if sidebar_row(ui, current, name, "", |p, c| paint_folder(p, c, FOLDER)).clicked() {
-                    self.go_local(a, ps);
-                }
-            }
-
-            section_title(ui, "DEVICES");
-            self.refresh_devices();
-            for (name, path) in self.devices.clone() {
-                let current = !self.panes[a].is_remote() && self.panes[a].path == path;
-                if sidebar_row(ui, current, &name, "", paint_disk).clicked() {
-                    self.go_local(a, path);
-                }
+            ui.add_space(12.0);
+        });
+        // empty space: right-click for a new group
+        rest.context_menu(|ui| {
+            if ui.button("New Group…").clicked() {
+                todo.push(Do::NewGroup);
+                ui.close();
             }
         });
+
+        // ---- reordering by dragging, and dropping folders from the panes
+        let pointer = ui.ctx().pointer_latest_pos();
+        let groups_len = self.sidebar.groups.len();
+        let slot_for_item = |pos: Pos2, sb: &crate::sidebar::Sidebar| -> Option<(usize, usize, f32)> {
+            for (r, g, i) in &rows {
+                if pos.y < r.top() || pos.y > r.bottom() {
+                    continue;
+                }
+                if !sb.groups[*g].kind.holds_items() {
+                    return None;
+                }
+                return Some(match i {
+                    None => (*g, 0, r.bottom()),
+                    Some(i) if sb.groups[*g].items.is_empty() => (*g, *i, r.center().y),
+                    Some(i) if pos.y < r.center().y => (*g, *i, r.top()),
+                    Some(i) => (*g, i + 1, r.bottom()),
+                });
+            }
+            None
+        };
+        let group_span = |g: usize| -> Option<(f32, f32)> {
+            let ys = rows.iter().filter(|(_, gg, _)| *gg == g).map(|(r, _, _)| r).chain(list_rows.iter().filter(|(_, gg)| *gg == g).map(|(r, _)| r));
+            ys.fold(None, |acc: Option<(f32, f32)>, r| Some(acc.map_or((r.top(), r.bottom()), |(t, b)| (t.min(r.top()), b.max(r.bottom())))))
+        };
+        if let (Some(SideDrag::Item { group, index }), Some(pos)) = (side_drag, pointer) {
+            if let Some((g, i, y)) = slot_for_item(pos, &self.sidebar) {
+                ui.painter().line_segment([Pos2::new(list_rect.left() + 14.0, y), Pos2::new(list_rect.right() - 10.0, y)], Stroke::new(2.0, ACCENT));
+                if ui.input(|inp| inp.pointer.any_released()) {
+                    self.sidebar.move_item((group, index), g, i);
+                    self.save_sidebar();
+                }
+            }
+        }
+        if let (Some(SideDrag::Group(from)), Some(pos)) = (side_drag, pointer.filter(|p| list_rect.contains(*p))) {
+            for g in 0..groups_len {
+                if let Some((t, b)) = group_span(g) {
+                    if pos.y >= t - 6.0 && pos.y <= b + 6.0 {
+                        let (to, y) = if pos.y < (t + b) / 2.0 { (g, t - 3.0) } else { (g + 1, b + 3.0) };
+                        ui.painter().line_segment([Pos2::new(list_rect.left() + 10.0, y), Pos2::new(list_rect.right() - 10.0, y)], Stroke::new(2.0, ACCENT));
+                        if ui.input(|inp| inp.pointer.any_released()) {
+                            self.sidebar.move_group(from, to);
+                            self.save_sidebar();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if self.drag.is_some() {
+            if let Some(pos) = pointer.filter(|p| list_rect.contains(*p)) {
+                if let Some((g, i, y)) = slot_for_item(pos, &self.sidebar) {
+                    self.drop_targets.push((list_rect, DropTarget::Sidebar { group: g, index: i }));
+                    if matches!(hover, Some(DropTarget::Sidebar { .. })) {
+                        ui.painter().line_segment([Pos2::new(list_rect.left() + 14.0, y), Pos2::new(list_rect.right() - 10.0, y)], Stroke::new(2.0, ACCENT));
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test-sidebar-rows"), rows.clone()));
+        if self.side_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+            self.side_drag = None;
+        }
+
+        for d in todo {
+            match d {
+                Do::Open(g, i, pane) => {
+                    if let Some(it) = self.sidebar.groups.get(g).and_then(|x| x.items.get(i)).cloned() {
+                        match pane {
+                            Some(p) => self.open_sidebar_item(p, &it, true),
+                            None => self.open_sidebar_item(a, &it, false),
+                        }
+                    }
+                }
+                Do::OpenDevice(path, pane) => match pane {
+                    Some(p) => self.open_local_tab(p, path),
+                    None => self.go_local(a, path),
+                },
+                Do::Toggle(g) => {
+                    if let Some(x) = self.sidebar.groups.get_mut(g) {
+                        x.collapsed = !x.collapsed;
+                    }
+                    self.save_sidebar();
+                }
+                Do::Remove(g, i) => {
+                    let it = self.sidebar.groups.get(g).and_then(|x| x.items.get(i)).cloned();
+                    if let Some(SItem::Server { fav }) = it {
+                        if let Some(f) = self.favorites.iter().find(|f| f.id == fav).cloned() {
+                            self.dialog = Some(Dialog::ConfirmRemoveServer { fav: f });
+                        }
+                    } else if let Some(x) = self.sidebar.groups.get_mut(g) {
+                        if i < x.items.len() {
+                            x.items.remove(i);
+                        }
+                        self.save_sidebar();
+                    }
+                }
+                Do::Rename(g, i) => {
+                    let text = self.sidebar.groups.get(g).and_then(|x| x.items.get(i)).map(|it| it.title(&self.favorites)).unwrap_or_default();
+                    self.dialog = Some(Dialog::Prompt { title: "Rename".into(), text, purpose: crate::app::Prompt::RenameItem(g, i) });
+                }
+                Do::RenameGroup(g) => {
+                    let text = self.sidebar.groups.get(g).map(|x| x.name.clone()).unwrap_or_default();
+                    self.dialog = Some(Dialog::Prompt { title: "Rename Group".into(), text, purpose: crate::app::Prompt::RenameGroup(g) });
+                }
+                Do::NewGroup => self.dialog = Some(Dialog::Prompt { title: "New Group".into(), text: "New Group".into(), purpose: crate::app::Prompt::NewGroup }),
+                Do::DeleteGroup(g) => {
+                    if g < self.sidebar.groups.len() && self.sidebar.groups[g].kind == GroupKind::Custom {
+                        let grp = self.sidebar.groups.remove(g);
+                        // servers stay listed: they go back to Servers
+                        let servers: Vec<SItem> = grp.items.into_iter().filter(|i| matches!(i, SItem::Server { .. })).collect();
+                        if let Some(s) = self.sidebar.groups.iter_mut().find(|x| x.kind == GroupKind::Servers) {
+                            s.items.extend(servers);
+                        }
+                        self.save_sidebar();
+                    }
+                }
+                Do::EditServer(id) => {
+                    if let Some(f) = self.favorites.iter().find(|f| f.id == id).cloned() {
+                        self.open_connect(a, Some(&f));
+                    }
+                }
+                Do::CopyText(t) => self.ctx.copy_text(t),
+                Do::Reveal(p) => {
+                    let _ = crate::mac::reveal_in_finder(std::path::Path::new(&p));
+                }
+                Do::OpenWorkspace(i) => {
+                    if let Some(w) = self.workspaces.get(i).cloned() {
+                        self.open_workspace(&w);
+                    }
+                }
+                Do::UpdateWorkspace(i) => {
+                    if let Some(name) = self.workspaces.get(i).map(|w| w.name.clone()) {
+                        let ws = self.current_workspace(name);
+                        self.workspaces[i] = ws;
+                        crate::settings::save_workspaces(&self.workspaces);
+                    }
+                }
+                Do::RenameWorkspace(i) => {
+                    let text = self.workspaces.get(i).map(|w| w.name.clone()).unwrap_or_default();
+                    self.dialog = Some(Dialog::Prompt { title: "Rename Workspace".into(), text, purpose: crate::app::Prompt::RenameWorkspace(i) });
+                }
+                Do::DeleteWorkspace(i) => self.dialog = Some(Dialog::ConfirmDeleteWorkspace { index: i }),
+                Do::SaveWorkspace => self.run_action(Action::SaveWorkspace),
+                Do::MoveTo(g, i, to) => {
+                    if g == usize::MAX {
+                        self.side_drag = Some(SideDrag::Group(i));
+                    } else if to == usize::MAX {
+                        self.side_drag = Some(SideDrag::Item { group: g, index: i });
+                    } else {
+                        let n = self.sidebar.groups.get(to).map(|x| x.items.len()).unwrap_or(0);
+                        self.sidebar.move_item((g, i), to, n);
+                        self.save_sidebar();
+                    }
+                }
+            }
+        }
+        // keep each server's group name in step with where it sits (for the Connect dialog)
+        let mut changed = false;
+        for g in &self.sidebar.groups {
+            let name = if g.kind == GroupKind::Custom { g.name.clone() } else { String::new() };
+            for it in &g.items {
+                if let SItem::Server { fav } = it {
+                    if let Some(f) = self.favorites.iter_mut().find(|f| f.id == *fav) {
+                        if f.group != name {
+                            f.group = name.clone();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            crate::favorites::save(&self.favorites);
+        }
     }
 
-    /// Carries out what happened in a pane (or a menu) this frame.
+    /// Carries out what happened in a pane (or the toolbar) this frame.
     fn apply(&mut self, cmds: Vec<Cmd>, idx: usize) {
         for c in cmds {
             match c {
@@ -728,7 +1303,12 @@ impl App {
                     let p = &mut self.panes[idx];
                     let Some(name) = p.entries.get(i).map(|e| e.name.clone()) else { continue };
                     if double {
-                        self.open_entry(idx, &name);
+                        if mods.command && p.entries[i].is_dir {
+                            let path = vfs::join(&p.path, &name);
+                            self.open_path_in_tab(idx, idx, path, None);
+                        } else {
+                            self.open_entry(idx, &name);
+                        }
                         continue;
                     }
                     if mods.command {
@@ -788,9 +1368,94 @@ impl App {
                     self.active = idx;
                     self.new_tab(idx);
                 }
+                Cmd::StartDrag(name) => self.start_drag(idx, &name),
+                Cmd::StartMarquee(start) => {
+                    self.active = idx;
+                    let keep = self.ctx.input(|i| i.modifiers.command || i.modifiers.shift);
+                    let base = if keep { self.panes[idx].selected.clone() } else { BTreeSet::new() };
+                    if !keep {
+                        self.panes[idx].selected.clear();
+                    }
+                    self.marquee = Some(Marquee { side: idx, start, base });
+                }
+                Cmd::ResizeCol { left, right, dx, name_room } => {
+                    let w = &mut self.settings.col_widths;
+                    // widths read from settings.json may be anything: start from sane ones
+                    *w = col_widths(*w);
+                    // a range that can't be empty, so clamp never panics
+                    let within = |x: f32, lo: f32, hi: f32| x.clamp(lo.min(hi), hi.max(lo));
+                    match left {
+                        // between two columns: one grows as much as the other shrinks
+                        Some(l) => {
+                            let dx = within(dx, MIN_COL_W - w[l], w[right] - MIN_COL_W);
+                            w[l] += dx;
+                            w[right] -= dx;
+                        }
+                        // between Name and this column: Name keeps at least its minimum (less
+                        // half a point, so rounding never tips a column out of view)
+                        None => {
+                            let dx = within(dx, -(name_room - 0.5).max(0.0), w[right] - MIN_COL_W);
+                            w[right] -= dx;
+                        }
+                    }
+                    self.settings_changed();
+                }
+                Cmd::PathNewTab(path, other) => {
+                    let to = if other { 1 - idx } else { idx };
+                    self.open_path_in_tab(idx, to, path, None);
+                }
+                Cmd::PathFavorite(path) => self.add_to_favorites(idx, Some(vec![path])),
+                Cmd::CopyText(t) => self.ctx.copy_text(t),
+                // the terminal opens in the clicked folder
+                Cmd::PathTerminal(path) => self.open_terminal(idx, path),
+                Cmd::OpenFolderTab(path, other) => {
+                    let to = if other { 1 - idx } else { idx };
+                    self.open_path_in_tab(idx, to, path, None);
+                }
+                Cmd::TabDrag(uid) => self.tab_drag = Some((idx, uid)),
+                Cmd::Back => self.go_back(idx),
+                Cmd::Forward => self.go_forward(idx),
             }
         }
     }
+}
+
+fn folder_icon(path: &str) -> Ic {
+    let home = dirs::home_dir().map(|h| h.to_string_lossy().to_string()).unwrap_or_default();
+    match path {
+        "/Applications" => Ic::Apps,
+        "/" => Ic::Disk,
+        p if p == home => Ic::Home,
+        p if p == format!("{home}/Desktop") => Ic::Desktop,
+        p if p == format!("{home}/Documents") => Ic::Doc,
+        p if p == format!("{home}/Downloads") => Ic::Download,
+        _ => Ic::Folder,
+    }
+}
+
+/// One sidebar row: icon, name, an optional hint at the right.
+fn side_row(ui: &mut egui::Ui, selected: bool, label: &str, hint: &str, paint_icon: impl FnOnce(&egui::Painter, Pos2)) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    let pill = rect.shrink2(Vec2::new(10.0, 1.0));
+    if selected {
+        painter.rect_filled(pill, CornerRadius::same(7), Color32::from_rgb(0xDC, 0xDC, 0xE0));
+    } else if resp.hovered() {
+        painter.rect_filled(pill, CornerRadius::same(7), Color32::from_rgb(0xE5, 0xE5, 0xE9));
+    }
+    paint_icon(&painter, Pos2::new(rect.left() + 30.0, rect.center().y));
+    let right = if hint.is_empty() { rect.right() - 12.0 } else { rect.right() - 52.0 };
+    painter.with_clip_rect(Rect::from_x_y_ranges(rect.left()..=right, rect.y_range())).text(
+        Pos2::new(rect.left() + 48.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        TEXT,
+    );
+    if !hint.is_empty() {
+        painter.text(Pos2::new(rect.right() - 18.0, rect.center().y), Align2::RIGHT_CENTER, hint, FontId::proportional(10.5), TEXT_DIM);
+    }
+    resp
 }
 
 // ------------------------------------------------------------------ one pane
@@ -798,27 +1463,49 @@ impl App {
 #[derive(Clone, Copy)]
 struct Cols {
     name: Rect,
-    size: Rect,
     date: Option<Rect>,
+    size: Option<Rect>,
     kind: Option<Rect>,
 }
 
-fn columns(r: Rect, show_date: bool, show_kind: bool) -> Cols {
-    let mut right = r.right() - 10.0;
-    let kind = show_kind.then(|| {
-        let c = Rect::from_x_y_ranges(right - COL_KIND..=right, r.y_range());
-        right -= COL_KIND + 10.0;
-        c
-    });
-    let date = show_date.then(|| {
-        let c = Rect::from_x_y_ranges(right - COL_DATE..=right, r.y_range());
-        right -= COL_DATE + 10.0;
-        c
-    });
-    let size = Rect::from_x_y_ranges(right - COL_SIZE..=right, r.y_range());
-    right -= COL_SIZE + 10.0;
-    let name = Rect::from_x_y_ranges(r.left() + 32.0..=right.max(r.left() + 40.0), r.y_range());
-    Cols { name, size, date, kind }
+const MIN_NAME_W: f32 = 140.0;
+const MIN_COL_W: f32 = 50.0;
+
+/// Column widths no narrower than the minimum (and the usual ones in place of nonsense).
+fn col_widths(w: [f32; 3]) -> [f32; 3] {
+    let start = [170.0, 80.0, 120.0];
+    let mut out = w;
+    for i in 0..3 {
+        out[i] = if w[i].is_finite() { w[i].max(MIN_COL_W) } else { start[i] };
+    }
+    out
+}
+
+/// Finder's column order: Name, Date Modified, Size, Kind. `w` are the widths of the last three;
+/// Name takes the rest.
+fn columns(r: Rect, w: [f32; 3]) -> Cols {
+    let w = col_widths(w);
+    let gap = 10.0;
+    let name_left = r.left() + 44.0;
+    let room = r.right() - 14.0 - name_left;
+    // columns that don't fit are left out, Kind first, then Date
+    let need = |cols: &[f32]| cols.iter().map(|x| x + gap).sum::<f32>() + MIN_NAME_W;
+    let show_kind = need(&[w[0], w[1], w[2]]) <= room;
+    let show_date = show_kind || need(&[w[0], w[1]]) <= room;
+    let show_size = need(&[w[1]]) <= room;
+    let mut right = r.right() - 14.0;
+    let mut take = |on: bool, width: f32| {
+        on.then(|| {
+            let c = Rect::from_x_y_ranges(right - width..=right, r.y_range());
+            right -= width + gap;
+            c
+        })
+    };
+    let kind = take(show_kind, w[2]);
+    let size = take(show_size, w[1]);
+    let date = take(show_date, w[0]);
+    let name = Rect::from_x_y_ranges(name_left..=right.max(name_left + 40.0), r.y_range());
+    Cols { name, date, size, kind }
 }
 
 impl App {
@@ -826,71 +1513,84 @@ impl App {
         let is_active = self.active == idx;
         let painter = ui.painter_at(bar);
         painter.rect_filled(bar, CornerRadius::ZERO, TAB_BAR);
+        painter.line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, LINE));
         let side = &self.panes.sides[idx];
-        let n = side.tabs.len();
-        let pinned_w = 42.0;
-        let plus_w = 26.0;
+        let blank = side.tabs.len() == 1 && side.tabs[0].blank;
+        let n = if blank { 0 } else { side.tabs.len() };
+        let plus_w = 30.0;
+        let pinned_w = 40.0;
         let pinned = side.tabs.iter().filter(|t| t.pinned).count();
-        let free = n - pinned;
-        let avail = bar.width() - 12.0 - plus_w - pinned as f32 * (pinned_w + 2.0);
-        let w = if free > 0 { (avail / free as f32 - 2.0).clamp(60.0, 240.0) } else { 0.0 };
-        let mut x = bar.left() + 6.0;
-        for (i, t) in side.tabs.iter().enumerate() {
+        let free = n.saturating_sub(pinned);
+        let avail = bar.width() - plus_w - pinned as f32 * pinned_w;
+        let w = if free > 0 { (avail / free as f32).clamp(70.0, 10_000.0) } else { 0.0 };
+        let mut x = bar.left();
+        let mut slots: Vec<(usize, usize, Rect)> = Vec::new();
+        for (i, t) in side.tabs.iter().enumerate().take(n) {
             let tw = if t.pinned { pinned_w } else { w };
-            let tab = Rect::from_min_size(Pos2::new(x, bar.top() + 5.0), Vec2::new(tw, 27.0));
-            x += tw + 2.0;
+            let tab = Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(tw, bar.height() - 1.0));
+            x += tw;
             if tab.left() > bar.right() - plus_w {
                 break;
             }
             let current = i == side.cur;
-            let resp = ui.interact(tab, ui.scope_id().with(("tab", idx, t.uid)), Sense::click());
-            let fill = if current { LIST_BG } else if resp.hovered() { Color32::from_rgb(0xF2, 0xF2, 0xF5) } else { TAB_IDLE };
-            painter.rect_filled(tab, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, fill);
-            if current && is_active {
-                painter.line_segment([tab.left_top() + Vec2::new(8.0, 1.0), tab.right_top() + Vec2::new(-8.0, 1.0)], Stroke::new(2.0, ACCENT));
+            let resp = ui.interact(tab, ui.scope_id().with(("tab", idx, t.uid)), Sense::click_and_drag());
+            slots.push((idx, i, tab));
+            if resp.drag_started() {
+                cmds.push(Cmd::TabDrag(t.uid));
             }
-            let ic = Pos2::new(tab.left() + if t.pinned { tab.width() / 2.0 } else { 20.0 }, tab.center().y);
-            match t.protocol {
-                Some(pr) => paint_badge(&painter, ic + Vec2::new(2.0, 0.0), pr.badge(), pr.color()),
-                None => paint_folder(&painter, ic, FOLDER),
+            let dragged = self.tab_drag.map(|(_, u)| u == t.uid).unwrap_or(false);
+            let fill = if dragged { Color32::from_rgb(0xD8, 0xD8, 0xDC) } else if current { TAB_CUR } else if resp.hovered() { Color32::from_rgb(0xE2, 0xE2, 0xE5) } else { TAB_BAR };
+            painter.rect_filled(tab, CornerRadius::ZERO, fill);
+            if i + 1 < n && !current && i + 1 != side.cur {
+                painter.line_segment([tab.right_top() + Vec2::new(0.0, 6.0), tab.right_bottom() - Vec2::new(0.0, 6.0)], Stroke::new(1.0, Color32::from_rgb(0xD4, 0xD4, 0xD8)));
+            }
+            if current && is_active {
+                painter.line_segment([tab.left_bottom() + Vec2::new(0.0, -1.0), tab.right_bottom() + Vec2::new(0.0, -1.0)], Stroke::new(2.0, ACCENT));
             }
             if t.pinned {
-                painter.circle_filled(Pos2::new(tab.right() - 6.0, tab.top() + 6.0), 2.5, ACCENT);
+                let c = tab.center();
+                match t.protocol {
+                    Some(pr) => paint_badge(&painter, c, pr.badge(), pr.color()),
+                    None => paint_folder(&painter, c, false),
+                }
             } else {
-                let mut right = tab.right() - 6.0;
-                let show_close = n > 1 && (resp.hovered() || current);
-                let close_rect = Rect::from_center_size(Pos2::new(tab.right() - 14.0, tab.center().y), Vec2::splat(16.0));
-                if show_close {
-                    let cr = ui.interact(close_rect, ui.scope_id().with(("tab-close", idx, t.uid)), Sense::click()).on_hover_text("Close Tab  ⌘W");
+                // title centred, with its icon; the close button shows on hover at the left
+                let name = t.tab_name();
+                let font = FontId::proportional(12.0);
+                let tw_text = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), font.clone(), TEXT).size().x);
+                let max_text = (tab.width() - 64.0).max(20.0);
+                let shown_w = tw_text.min(max_text);
+                let start = tab.center().x - (shown_w + 22.0) / 2.0;
+                let ic = Pos2::new(start + 8.0, tab.center().y);
+                match t.protocol {
+                    Some(pr) => paint_badge(&painter, ic + Vec2::new(4.0, 0.0), pr.badge(), pr.color()),
+                    None => paint_folder(&painter, ic, false),
+                }
+                let text_left = start + if t.protocol.is_some() { 30.0 } else { 22.0 };
+                let tr = Rect::from_x_y_ranges(text_left..=(text_left + max_text), tab.y_range());
+                painter.with_clip_rect(tr).text(Pos2::new(text_left, tab.center().y), Align2::LEFT_CENTER, &name, font, if current { TEXT } else { TEXT_DIM });
+                if resp.hovered() || (current && n > 1) {
+                    let close_rect = Rect::from_center_size(Pos2::new(tab.left() + 14.0, tab.center().y), Vec2::splat(16.0));
+                    let cr = ui.interact(close_rect, ui.scope_id().with(("tab-close", idx, t.uid)), Sense::click()).on_hover_text(format!("Close Tab  {}", self.shortcut(Action::CloseTab)));
                     if cr.hovered() {
-                        painter.rect_filled(close_rect, CornerRadius::same(4), Color32::from_rgb(0xE0, 0xE0, 0xE6));
+                        painter.rect_filled(close_rect, CornerRadius::same(4), Color32::from_rgb(0xD6, 0xD6, 0xDA));
                     }
                     painter.text(close_rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(14.0), TEXT_DIM);
                     if cr.clicked() {
                         cmds.push(Cmd::CloseTab(i));
                     }
-                    right = close_rect.left() - 2.0;
                 }
                 if t.is_remote() && current {
-                    let b = Rect::from_center_size(Pos2::new(right - 9.0, tab.center().y), Vec2::splat(18.0));
-                    let r = ui.interact(b, ui.scope_id().with(("eject", idx, t.uid)), Sense::click()).on_hover_text("Disconnect  ⌘E");
+                    let b = Rect::from_center_size(Pos2::new(tab.right() - 14.0, tab.center().y), Vec2::splat(18.0));
+                    let r = ui.interact(b, ui.scope_id().with(("eject", idx, t.uid)), Sense::click()).on_hover_text(format!("Disconnect  {}", self.shortcut(Action::Disconnect)));
                     if r.hovered() {
-                        painter.rect_filled(b, CornerRadius::same(4), Color32::from_rgb(0xE4, 0xE4, 0xE8));
+                        painter.rect_filled(b, CornerRadius::same(4), Color32::from_rgb(0xE0, 0xE0, 0xE4));
                     }
-                    painter.text(b.center(), Align2::CENTER_CENTER, "⏏", FontId::proportional(13.0), TEXT_DIM);
+                    painter.text(b.center(), Align2::CENTER_CENTER, "⏏", FontId::proportional(12.0), TEXT_DIM);
                     if r.clicked() {
                         cmds.push(Cmd::Disconnect);
                     }
-                    right = b.left() - 2.0;
                 }
-                let text_rect = Rect::from_x_y_ranges(tab.left() + 38.0..=right.max(tab.left() + 40.0), tab.y_range());
-                painter.with_clip_rect(text_rect).text(
-                    Pos2::new(text_rect.left(), tab.center().y),
-                    Align2::LEFT_CENTER,
-                    t.tab_name(),
-                    FontId::proportional(12.5),
-                    if current { TEXT } else { TEXT_DIM },
-                );
             }
             let resp = resp.on_hover_text(format!("{}{}", if t.pinned { "📌 " } else { "" }, if t.is_remote() { format!("{} · {}", t.title, t.path) } else { display_path(&t.path) }));
             if resp.clicked() {
@@ -909,7 +1609,7 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
-                if ui.add_enabled(n > 1 && !t.pinned, egui::Button::new("Close Tab")).clicked() {
+                if ui.button("Close Tab").clicked() {
                     cmds.push(Cmd::CloseTab(i));
                     ui.close();
                 }
@@ -917,24 +1617,35 @@ impl App {
                     cmds.push(Cmd::CloseOthers(i));
                     ui.close();
                 }
+                if ui.button("Close All Tabs").clicked() {
+                    cmds.push(Cmd::Act(Action::CloseAllTabs));
+                    ui.close();
+                }
             });
         }
-        let plus = Rect::from_center_size(Pos2::new((x + plus_w / 2.0).min(bar.right() - plus_w / 2.0), bar.center().y + 2.0), Vec2::splat(22.0));
-        let pr = ui.interact(plus, ui.scope_id().with(("tab-plus", idx)), Sense::click()).on_hover_text("New Tab  ⌘T");
+        let plus = Rect::from_center_size(Pos2::new(bar.right() - plus_w / 2.0, bar.center().y), Vec2::splat(22.0));
+        let pr = ui.interact(plus, ui.scope_id().with(("tab-plus", idx)), Sense::click()).on_hover_text(format!("New Tab  {}", self.shortcut(Action::NewTab)));
         if pr.hovered() {
-            painter.rect_filled(plus, CornerRadius::same(5), Color32::from_rgb(0xEE, 0xEE, 0xF2));
+            painter.rect_filled(plus, CornerRadius::same(5), Color32::from_rgb(0xDE, 0xDE, 0xE2));
         }
-        painter.text(plus.center(), Align2::CENTER_CENTER, "+", FontId::proportional(16.0), TEXT_DIM);
+        painter.text(plus.center(), Align2::CENTER_CENTER, "+", FontId::proportional(17.0), TEXT_DIM);
         if pr.clicked() {
             cmds.push(Cmd::NewTab);
         }
+        self.tab_slots.extend(slots);
+        self.tab_bars.push((idx, bar));
     }
 
-    fn path_bar(&self, ui: &mut egui::Ui, idx: usize, path_rect: Rect, cmds: &mut Vec<Cmd>) {
+    /// The path bar, at the top of the pane. Right-click a folder for more; drop items on a
+    /// folder to move them there.
+    fn path_bar(&self, ui: &mut egui::Ui, idx: usize, path_rect: Rect, cmds: &mut Vec<Cmd>, targets: &mut Vec<(Rect, DropTarget)>) {
         let p = &self.panes[idx];
         let painter = ui.painter_at(path_rect);
-        painter.rect_filled(path_rect, CornerRadius::ZERO, LIST_BG);
+        painter.rect_filled(path_rect, CornerRadius::ZERO, PATH_BG);
         painter.line_segment([path_rect.left_bottom(), path_rect.right_bottom()], Stroke::new(1.0, LINE));
+        if p.blank {
+            return;
+        }
         let mut crumbs: Vec<(String, String)> = Vec::new();
         let root_label = if p.is_remote() { p.title.clone() } else { "Macintosh HD".into() };
         crumbs.push((root_label, "/".into()));
@@ -944,39 +1655,76 @@ impl App {
             acc.push_str(seg);
             crumbs.push((seg.to_string(), acc.clone()));
         }
-        let font = FontId::proportional(12.0);
-        let widths: Vec<f32> = crumbs
-            .iter()
-            .map(|(s, _)| ui.fonts_mut(|f| f.layout_no_wrap(s.clone(), font.clone(), TEXT).size().x) + 20.0)
-            .collect();
+        let font = FontId::proportional(11.5);
+        let widths: Vec<f32> = crumbs.iter().map(|(s, _)| ui.fonts_mut(|f| f.layout_no_wrap(s.clone(), font.clone(), TEXT).size().x) + 38.0).collect();
         // keep the end visible when the path is long
         let mut start = 0;
-        let avail = path_rect.width() - 40.0;
+        let avail = path_rect.width() - 30.0;
         while start + 1 < crumbs.len() && widths[start..].iter().sum::<f32>() > avail {
             start += 1;
         }
         let mut x = path_rect.left() + 10.0;
         if start > 0 {
-            painter.text(Pos2::new(x, path_rect.center().y), Align2::LEFT_CENTER, "… ›", font.clone(), TEXT_DIM);
-            x += 24.0;
+            painter.text(Pos2::new(x, path_rect.center().y), Align2::LEFT_CENTER, "…  ›", font.clone(), TEXT_DIM);
+            x += 26.0;
         }
+        let remote = p.is_remote();
         for (i, (label, path)) in crumbs.iter().enumerate().skip(start) {
-            let w = widths[i] - 20.0;
-            let r = Rect::from_min_size(Pos2::new(x - 4.0, path_rect.top() + 3.0), Vec2::new(w + 8.0, 20.0));
+            let w = widths[i] - 38.0;
+            let r = Rect::from_min_size(Pos2::new(x - 4.0, path_rect.top() + 3.0), Vec2::new(w + 26.0, path_rect.height() - 6.0));
             let resp = ui.interact(r, ui.scope_id().with(("crumb", idx, i)), Sense::click());
-            if resp.hovered() {
-                painter.rect_filled(r, CornerRadius::same(4), Color32::from_rgb(0xEC, 0xEC, 0xF0));
+            let target = DropTarget::Folder { side: idx, path: path.clone() };
+            let over = self.drag.is_some() && self.drop_hover.as_ref() == Some(&target);
+            if over {
+                painter.rect_filled(r, CornerRadius::same(5), ACCENT.gamma_multiply(0.18));
+                painter.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+            } else if resp.hovered() {
+                painter.rect_filled(r, CornerRadius::same(5), Color32::from_rgb(0xEA, 0xEA, 0xED));
+            }
+            targets.push((r, target));
+            let c = Pos2::new(x + 7.0, path_rect.center().y);
+            if i == 0 && !remote {
+                icon(&painter, c, Ic::Disk, TEXT_DIM);
+            } else if i == 0 {
+                icon(&painter, c, Ic::Globe, TEXT_DIM);
+            } else {
+                let k = 0.75;
+                paint_folder_sized(&painter, c, k, false);
             }
             let last = i == crumbs.len() - 1;
-            painter.text(Pos2::new(x, path_rect.center().y), Align2::LEFT_CENTER, label, font.clone(), if last { TEXT } else { TEXT_DIM });
+            painter.text(Pos2::new(x + 18.0, path_rect.center().y), Align2::LEFT_CENTER, label, font.clone(), if last { TEXT } else { HEAD_TEXT });
             if resp.clicked() {
                 cmds.push(Cmd::Nav(path.clone()));
             }
-            x += w;
+            resp.context_menu(|ui| {
+                ui.set_min_width(200.0);
+                if ui.button("Open in New Tab").clicked() {
+                    cmds.push(Cmd::PathNewTab(path.clone(), false));
+                    ui.close();
+                }
+                if ui.button("Open in Other Pane").clicked() {
+                    cmds.push(Cmd::PathNewTab(path.clone(), true));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Add to Favorites").clicked() {
+                    cmds.push(Cmd::PathFavorite(path.clone()));
+                    ui.close();
+                }
+                if ui.button("Copy Path").clicked() {
+                    cmds.push(Cmd::CopyText(path.clone()));
+                    ui.close();
+                }
+                if (!remote || p.protocol == Some(crate::favorites::Protocol::Sftp)) && ui.button("Open in Terminal").clicked() {
+                    cmds.push(Cmd::PathTerminal(path.clone()));
+                    ui.close();
+                }
+            });
+            x += w + 20.0;
             if !last {
-                painter.text(Pos2::new(x + 10.0, path_rect.center().y), Align2::CENTER_CENTER, "›", font.clone(), TEXT_DIM);
+                painter.text(Pos2::new(x + 4.0, path_rect.center().y), Align2::CENTER_CENTER, "›", font.clone(), TEXT_DIM);
             }
-            x += 20.0;
+            x += 14.0;
         }
     }
 
@@ -1027,122 +1775,231 @@ impl App {
     fn pane(&mut self, ui: &mut egui::Ui, idx: usize) {
         let full = ui.max_rect();
         let mut cmds: Vec<Cmd> = Vec::new();
-
-        let tab_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), 32.0));
+        ui.painter().rect_filled(full, CornerRadius::ZERO, LIST_BG);
+        let tab_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), TAB_H));
         self.tab_strip(ui, idx, tab_rect, &mut cmds);
-        let path_rect = Rect::from_min_size(Pos2::new(full.left(), tab_rect.bottom()), Vec2::new(full.width(), 26.0));
-        self.path_bar(ui, idx, path_rect, &mut cmds);
-
-        let view = self.panes[idx].view;
-        let body_top = path_rect.bottom();
-        let body = Rect::from_min_max(Pos2::new(full.left(), body_top), full.max);
-        match view {
-            ViewMode::List => self.list_view(ui, idx, body, &mut cmds),
-            ViewMode::Icons => self.icon_view(ui, idx, body, &mut cmds),
-            ViewMode::Columns => self.column_view(ui, idx, body, &mut cmds),
+        let path_rect = Rect::from_min_size(Pos2::new(full.left(), tab_rect.bottom()), Vec2::new(full.width(), PATHBAR_H));
+        let mut crumb_targets = Vec::new();
+        self.path_bar(ui, idx, path_rect, &mut cmds, &mut crumb_targets);
+        let body = Rect::from_min_max(Pos2::new(full.left(), path_rect.bottom()), full.max);
+        if self.panes[idx].blank {
+            self.empty_panel(ui, idx, body, &mut cmds);
+        } else {
+            self.drop_targets.push((full, DropTarget::Pane(idx)));
+            self.drop_targets.extend(crumb_targets);
+            match self.panes[idx].view {
+                ViewMode::List => self.list_view(ui, idx, body, &mut cmds),
+                ViewMode::Icons => self.icon_view(ui, idx, body, &mut cmds),
+                ViewMode::Columns => self.column_view(ui, idx, body, &mut cmds),
+            }
+            // dragged items are over this pane: outline it
+            if self.drag.is_some() && self.drop_hover == Some(DropTarget::Pane(idx)) && self.drag.as_ref().map(|d| d.side != idx || d.dir != self.panes[idx].path).unwrap_or(false) {
+                ui.painter().rect_stroke(body.shrink(2.0), CornerRadius::same(6), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+            }
         }
-        if ui.rect_contains_pointer(full) && ui.input(|i| i.pointer.any_pressed()) {
-            self.active = idx;
+        if ui.rect_contains_pointer(full) {
+            if ui.input(|i| i.pointer.any_pressed()) {
+                self.active = idx;
+            }
+            self.hover_pane = Some(idx);
+            // two fingers swiped sideways on the trackpad: right goes back, left goes forward
+            let events: Vec<(egui::TouchPhase, Vec2)> = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { delta, phase, source: egui::MouseWheelSource::Trackpad, .. } => Some((*phase, *delta)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for (phase, d) in events {
+                let s = &mut self.swipe[idx];
+                match phase {
+                    egui::TouchPhase::Start => *s = (0.0, false),
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel => *s = (0.0, false),
+                    egui::TouchPhase::Move => {
+                        if d.x.abs() > d.y.abs() * 1.5 {
+                            s.0 += d.x;
+                        } else if d.y.abs() > 2.0 {
+                            s.0 = 0.0;
+                        }
+                        if !s.1 && s.0.abs() > 110.0 {
+                            s.1 = true;
+                            cmds.push(if s.0 > 0.0 { Cmd::Back } else { Cmd::Forward });
+                        }
+                    }
+                }
+            }
         }
         self.apply(cmds, idx);
     }
 
+    /// A pane with every tab closed.
+    fn empty_panel(&mut self, ui: &mut egui::Ui, idx: usize, body: Rect, cmds: &mut Vec<Cmd>) {
+        ui.painter().rect_filled(body, CornerRadius::ZERO, Color32::from_rgb(0xFA, 0xFA, 0xFB));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("empty", idx)).max_rect(body).layout(egui::Layout::top_down(egui::Align::Center)));
+        child.add_space((body.height() / 2.0 - 70.0).max(20.0));
+        icon(child.painter(), Pos2::new(body.center().x, child.cursor().top() + 14.0), Ic::Folder, TEXT_DIM);
+        child.add_space(34.0);
+        child.label(egui::RichText::new("No Tabs Open").size(15.0).color(TEXT));
+        child.label(egui::RichText::new("Choose a place in the sidebar, or:").size(12.0).color(TEXT_DIM));
+        child.add_space(8.0);
+        child.horizontal(|ui| {
+            let w = 260.0;
+            ui.add_space(((body.width() - w) / 2.0).max(0.0));
+            if ui.button(format!("New Tab  {}", self.shortcut(Action::NewTab))).clicked() {
+                cmds.push(Cmd::NewTab);
+            }
+            if ui.button("Connect to Server…").clicked() {
+                self.active = idx;
+                cmds.push(Cmd::Act(Action::Connect));
+            }
+        });
+        if !self.closed.is_empty() {
+            child.add_space(4.0);
+            if child.button(format!("Reopen Closed Tab  {}", self.shortcut(Action::ReopenTab))).clicked() {
+                cmds.push(Cmd::Act(Action::ReopenTab));
+            }
+        }
+    }
+
     fn list_view(&mut self, ui: &mut egui::Ui, idx: usize, body: Rect, cmds: &mut Vec<Cmd>) {
         let is_active = self.active == idx;
-        let full = body;
-        let head = Rect::from_min_size(body.min, Vec2::new(full.width(), 22.0));
-        let show_kind = full.width() > 500.0;
-        let show_date = full.width() > 360.0;
+        let head = Rect::from_min_size(body.min, Vec2::new(body.width(), HEAD_H));
+        let widths = self.settings.col_widths;
         {
             let p = &self.panes[idx];
             let painter = ui.painter_at(head);
-            painter.rect_filled(head, CornerRadius::ZERO, Color32::from_rgb(0xF8, 0xF8, 0xF9));
-            painter.line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, LINE));
-            let c = columns(head, show_date, show_kind);
+            painter.rect_filled(head, CornerRadius::ZERO, LIST_BG);
+            painter.line_segment([head.left_bottom() + Vec2::new(8.0, 0.0), head.right_bottom() - Vec2::new(8.0, 0.0)], Stroke::new(1.0, LINE));
+            let c = columns(head, widths);
             let headers = [
-                (Some(c.name), "Name", SortKey::Name, false),
-                (Some(c.size), "Size", SortKey::Size, true),
-                (c.date, "Date Modified", SortKey::Date, false),
-                (c.kind, "Kind", SortKey::Kind, false),
+                (Some(c.name), "Name", SortKey::Name, false, None),
+                (c.date, "Date Modified", SortKey::Date, false, Some(0usize)),
+                (c.size, "Size", SortKey::Size, true, Some(1)),
+                (c.kind, "Kind", SortKey::Kind, false, Some(2)),
             ];
-            for (r, label, key, right_align) in headers {
+            for (r, label, key, right_align, resize) in headers {
                 let Some(r) = r else { continue };
                 let resp = ui.interact(r.expand2(Vec2::new(4.0, 0.0)), ui.scope_id().with(("head", idx, label)), Sense::click());
                 let on = p.sort == key;
-                let txt = if on { format!("{label} {}", if p.asc { "⏶" } else { "⏷" }) } else { label.to_string() };
-                let (pos, al) = if right_align {
-                    (Pos2::new(r.right(), r.center().y), Align2::RIGHT_CENTER)
+                let font = FontId::proportional(11.5);
+                let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x);
+                let (pos, al, arrow_x) = if right_align {
+                    (Pos2::new(r.right(), r.center().y), Align2::RIGHT_CENTER, r.right() - tw - 10.0)
                 } else {
-                    (Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER)
+                    (Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, r.left() + tw + 10.0)
                 };
-                painter.text(pos, al, txt, FontId::proportional(11.5), if on { TEXT } else { TEXT_DIM });
-                if key != SortKey::Name {
-                    painter.line_segment(
-                        [Pos2::new(r.left() - 5.0, r.top() + 5.0), Pos2::new(r.left() - 5.0, r.bottom() - 5.0)],
-                        Stroke::new(1.0, LINE),
-                    );
+                painter.text(pos, al, label, font, if on { TEXT } else { HEAD_TEXT });
+                if on {
+                    sort_arrow(&painter, Pos2::new(arrow_x, r.center().y), p.asc, HEAD_TEXT);
                 }
                 if resp.clicked() {
                     cmds.push(Cmd::Sort(key));
                 }
+                if let Some(i) = resize {
+                    // the edge on this column's left: dragging it moves the border between this
+                    // column and the one on its left (Name gives or takes the room)
+                    let x = r.left() - 5.0;
+                    painter.line_segment([Pos2::new(x, r.top() + 6.0), Pos2::new(x, r.bottom() - 6.0)], Stroke::new(1.0, LINE));
+                    let handle = Rect::from_x_y_ranges(x - 5.0..=x + 5.0, r.y_range());
+                    let h = ui.interact(handle, ui.scope_id().with(("resize", idx, i)), Sense::drag());
+                    if h.hovered() || h.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                    }
+                    if h.dragged() {
+                        if let Some(pt) = ui.ctx().pointer_latest_pos() {
+                            let dx = pt.x - x;
+                            if dx.abs() >= 0.5 {
+                                // the visible column on the left, if it isn't Name
+                                let left = (0..i).rev().find(|j| [c.date, c.size, c.kind][*j].is_some());
+                                let name_room = c.name.width() - MIN_NAME_W;
+                                cmds.push(Cmd::ResizeCol { left, right: i, dx, name_room });
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        let list_rect = Rect::from_min_max(Pos2::new(full.left(), head.bottom()), full.max);
-        ui.painter().rect_filled(list_rect, CornerRadius::ZERO, LIST_BG);
-        // clicking empty space makes the pane active (rows are drawn on top and win)
-        let bg = ui.interact(list_rect, ui.scope_id().with(("pane-bg", idx)), Sense::click());
+        let list_rect = Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max);
+        let bg = ui.interact(list_rect, ui.scope_id().with(("pane-bg", idx)), Sense::click_and_drag());
         let shown = self.panes[idx].visible(self.show_hidden(), &self.filter);
-        let mut child = ui.new_child(
-            egui::UiBuilder::new().id_salt(("list-ui", idx)).max_rect(list_rect).layout(egui::Layout::top_down(egui::Align::Min)),
-        );
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("list-ui", idx)).max_rect(list_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(list_rect);
         let placeholder = self.pane_placeholder(&mut child, idx, shown.is_empty());
+        let off_id = ui.scope_id().with(("list-offset", idx));
+        let prev_off = ui.ctx().data(|d| d.get_temp::<f32>(off_id)).unwrap_or(0.0);
+        let mut off = prev_off;
+        let marquee_here = self.marquee.as_ref().map(|m| m.side == idx).unwrap_or(false);
+        let pointer = ui.ctx().pointer_latest_pos();
         if !placeholder && !shown.is_empty() {
-            let off_id = ui.scope_id().with(("list-offset", idx));
             let scroll_to = if self.panes[idx].scroll_to_cursor { self.panes[idx].cursor.and_then(|c| shown.iter().position(|&i| i == c)) } else { None };
             self.panes[idx].scroll_to_cursor = false;
             let mut sa = egui::ScrollArea::vertical().id_salt(("list", idx)).auto_shrink([false, false]);
             if let Some(pos) = scroll_to {
-                let off = child.ctx().data(|d| d.get_temp::<f32>(off_id)).unwrap_or(0.0);
                 let y = pos as f32 * ROW_H;
                 let h = list_rect.height() - ROW_H;
-                if y < off {
+                if y < prev_off {
                     sa = sa.vertical_scroll_offset(y);
-                } else if y > off + h {
+                } else if y > prev_off + h {
                     sa = sa.vertical_scroll_offset(y - h);
+                }
+            } else if marquee_here {
+                // drawing a selection past the edge scrolls the list
+                if let Some(pt) = pointer {
+                    let max = (shown.len() as f32 * ROW_H - list_rect.height()).max(0.0);
+                    let step = if pt.y < list_rect.top() { -(list_rect.top() - pt.y).min(40.0) } else if pt.y > list_rect.bottom() { (pt.y - list_rect.bottom()).min(40.0) } else { 0.0 };
+                    if step != 0.0 {
+                        sa = sa.vertical_scroll_offset((prev_off + step / 2.0).clamp(0.0, max));
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
             let app: &App = self;
             let p = &app.panes[idx];
             let local_like = p.local_like();
             let sel_color = if is_active { SEL_ACTIVE } else { SEL_INACTIVE };
+            let dragging_here: BTreeSet<String> = app.drag.as_ref().filter(|d| d.side == idx && d.dir == p.path).map(|d| d.items.iter().map(|i| i.name.clone()).collect()).unwrap_or_default();
+            let mut targets: Vec<(Rect, DropTarget)> = Vec::new();
             let out = sa.show_rows(&mut child, ROW_H, shown.len(), |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for vis in range {
                     let i = shown[vis];
                     let e = &p.entries[i];
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click_and_drag());
                     let painter = ui.painter();
                     let selected = p.selected.contains(&e.name);
-                    let fill = if selected { sel_color } else if vis % 2 == 1 { ROW_ALT } else { LIST_BG };
-                    painter.rect_filled(rect, CornerRadius::ZERO, fill);
+                    let pill = rect.shrink2(Vec2::new(8.0, 0.0));
+                    if selected {
+                        painter.rect_filled(pill, CornerRadius::same(5), sel_color);
+                    } else if vis % 2 == 1 {
+                        painter.rect_filled(pill, CornerRadius::same(5), ROW_ALT);
+                    }
+                    let path = vfs::join(&p.path, &e.name);
+                    if e.is_dir && !dragging_here.contains(&e.name) {
+                        let t = DropTarget::Folder { side: idx, path: path.clone() };
+                        if app.drag.is_some() && app.drop_hover.as_ref() == Some(&t) {
+                            painter.rect_stroke(pill, CornerRadius::same(5), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+                        }
+                        targets.push((rect, t));
+                    }
                     if is_active && p.cursor == Some(i) && !selected {
-                        painter.rect_stroke(rect.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.0, Color32::from_rgb(0xA8, 0xC4, 0xEE)), StrokeKind::Inside);
+                        painter.rect_stroke(pill.shrink(0.5), CornerRadius::same(5), Stroke::new(1.0, Color32::from_rgb(0xA8, 0xC4, 0xEE)), StrokeKind::Inside);
                     }
                     let strong = selected && is_active;
                     let txt = if strong { Color32::WHITE } else { TEXT };
                     let dim = if strong { Color32::from_rgb(0xE4, 0xEC, 0xFA) } else { TEXT_DIM };
-                    let ic = Pos2::new(rect.left() + 17.0, rect.center().y);
+                    let ic = Pos2::new(rect.left() + 30.0, rect.center().y);
                     if e.is_dir {
-                        paint_folder(painter, ic, if strong { Color32::from_rgb(0xB8, 0xDA, 0xFA) } else { FOLDER });
+                        paint_folder(painter, ic, strong);
                     } else {
                         paint_file(painter, ic);
                     }
                     if e.link {
                         paint_link_badge(painter, ic + Vec2::new(-5.0, 5.0), 1.0);
                     }
-                    let c = columns(rect, show_date, show_kind);
+                    let c = columns(rect, widths);
                     let f = FontId::proportional(13.0);
                     let name_color = if e.hidden() { txt.gamma_multiply(0.55) } else { txt };
                     let name_w = ui.fonts_mut(|fo| fo.layout_no_wrap(e.name.clone(), f.clone(), name_color).size().x);
@@ -1152,15 +2009,27 @@ impl App {
                         let tx = (c.name.left() + name_w + 8.0).min(name_clip.right() + 6.0);
                         paint_tags(painter, tx, c.name.center().y, &e.tags);
                     }
-                    painter.with_clip_rect(c.size).text(Pos2::new(c.size.right(), c.size.center().y), Align2::RIGHT_CENTER, app.size_text(idx, e), f.clone(), dim);
                     if let Some(d) = c.date {
                         painter.with_clip_rect(d).text(Pos2::new(d.left(), d.center().y), Align2::LEFT_CENTER, human_date(e.modified), f.clone(), dim);
+                    }
+                    if let Some(s) = c.size {
+                        painter.with_clip_rect(s).text(Pos2::new(s.right(), s.center().y), Align2::RIGHT_CENTER, app.size_text(idx, e), f.clone(), dim);
                     }
                     if let Some(k) = c.kind {
                         painter.with_clip_rect(k).text(Pos2::new(k.left(), k.center().y), Align2::LEFT_CENTER, kind_of(e), f.clone(), dim);
                     }
+                    if resp.drag_started() {
+                        // on the icon or the name: drag the items; elsewhere: draw a selection
+                        let origin = ui.input(|inp| inp.pointer.press_origin()).unwrap_or(rect.center());
+                        let grab = Rect::from_x_y_ranges(rect.left() + 8.0..=(c.name.left() + name_w + 8.0).min(c.name.right()), rect.y_range());
+                        if grab.contains(origin) {
+                            cmds.push(Cmd::StartDrag(e.name.clone()));
+                        } else {
+                            cmds.push(Cmd::StartMarquee(Pos2::new(origin.x, origin.y - list_rect.top() + prev_off)));
+                        }
+                    }
                     if resp.double_clicked() {
-                        cmds.push(Cmd::Click(i, Modifiers::NONE, true));
+                        cmds.push(Cmd::Click(i, ui.input(|inp| inp.modifiers), true));
                     } else if resp.clicked() {
                         cmds.push(Cmd::Click(i, ui.input(|inp| inp.modifiers), false));
                     } else if resp.secondary_clicked() {
@@ -1169,39 +2038,82 @@ impl App {
                     resp.context_menu(|ui| entry_menu(ui, app, e, local_like, cmds));
                 }
             });
-            child.ctx().data_mut(|d| d.insert_temp(off_id, out.state.unclamped_offset().y));
+            off = out.state.clamped_offset().y;
+            ui.ctx().data_mut(|d| d.insert_temp(off_id, off));
+            self.drop_targets.extend(targets);
+        }
+        if bg.drag_started() {
+            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(list_rect.min);
+            cmds.push(Cmd::StartMarquee(Pos2::new(origin.x, origin.y - list_rect.top() + prev_off)));
         }
         if bg.clicked() {
             cmds.push(Cmd::BgClick);
         }
         let app: &App = self;
         bg.context_menu(|ui| background_menu(ui, app, cmds));
+
+        // the rubber band: select the rows it touches
+        if marquee_here && !shown.is_empty() {
+            if let (Some(m), Some(pt)) = (&self.marquee, pointer) {
+                let cur = Pos2::new(pt.x, pt.y - list_rect.top() + off);
+                let (y0, y1) = (m.start.y.min(cur.y), m.start.y.max(cur.y));
+                let mut sel = m.base.clone();
+                let mut last = None;
+                if y1 >= 0.0 {
+                    let first = (y0.max(0.0) / ROW_H).floor() as usize;
+                    let lastrow = ((y1 / ROW_H).floor() as usize).min(shown.len() - 1);
+                    for &i in shown.iter().take(lastrow + 1).skip(first) {
+                        sel.insert(self.panes[idx].entries[i].name.clone());
+                        last = Some(i);
+                    }
+                }
+                let screen = Rect::from_two_pos(Pos2::new(m.start.x, m.start.y + list_rect.top() - off), pt);
+                let painter = ui.painter_at(list_rect);
+                painter.rect(screen, CornerRadius::same(2), ACCENT.gamma_multiply(0.12), Stroke::new(1.0, ACCENT.gamma_multiply(0.7)), StrokeKind::Inside);
+                let p = &mut self.panes[idx];
+                p.selected = sel;
+                if last.is_some() {
+                    p.cursor = last;
+                }
+            }
+        }
     }
 
     fn icon_view(&mut self, ui: &mut egui::Ui, idx: usize, body: Rect, cmds: &mut Vec<Cmd>) {
         let is_active = self.active == idx;
-        ui.painter().rect_filled(body, CornerRadius::ZERO, LIST_BG);
-        let bg = ui.interact(body, ui.scope_id().with(("pane-bg", idx)), Sense::click());
+        let bg = ui.interact(body, ui.scope_id().with(("pane-bg", idx)), Sense::click_and_drag());
         let shown = self.panes[idx].visible(self.show_hidden(), &self.filter);
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("icons-ui", idx)).max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(body);
         let cols = (((body.width() - 16.0) / ICON_CELL.x).floor() as usize).max(1);
         self.panes[idx].grid_cols = cols;
         let placeholder = self.pane_placeholder(&mut child, idx, shown.is_empty());
+        let off_id = ui.scope_id().with(("icon-offset", idx));
+        let prev_off = ui.ctx().data(|d| d.get_temp::<f32>(off_id)).unwrap_or(0.0);
+        let mut off = prev_off;
+        let row_h = ICON_CELL.y;
+        let marquee_here = self.marquee.as_ref().map(|m| m.side == idx).unwrap_or(false);
+        let pointer = ui.ctx().pointer_latest_pos();
         if !placeholder && !shown.is_empty() {
             let rows = shown.len().div_ceil(cols);
-            let row_h = ICON_CELL.y;
-            let off_id = ui.scope_id().with(("icon-offset", idx));
             let mut sa = egui::ScrollArea::vertical().id_salt(("icons", idx)).auto_shrink([false, false]);
             if self.panes[idx].scroll_to_cursor {
                 if let Some(pos) = self.panes[idx].cursor.and_then(|c| shown.iter().position(|&i| i == c)) {
-                    let off = child.ctx().data(|d| d.get_temp::<f32>(off_id)).unwrap_or(0.0);
                     let y = (pos / cols) as f32 * row_h;
                     let h = body.height() - row_h;
-                    if y < off {
+                    if y < prev_off {
                         sa = sa.vertical_scroll_offset(y);
-                    } else if y > off + h {
+                    } else if y > prev_off + h {
                         sa = sa.vertical_scroll_offset(y - h);
+                    }
+                }
+            } else if marquee_here {
+                if let Some(pt) = pointer {
+                    let max = (rows as f32 * row_h - body.height()).max(0.0);
+                    let step = if pt.y < body.top() { -(body.top() - pt.y).min(40.0) } else if pt.y > body.bottom() { (pt.y - body.bottom()).min(40.0) } else { 0.0 };
+                    if step != 0.0 {
+                        sa = sa.vertical_scroll_offset((prev_off + step / 2.0).clamp(0.0, max));
+                        ui.ctx().request_repaint();
                     }
                 }
             }
@@ -1209,6 +2121,8 @@ impl App {
             let app: &App = self;
             let p = &app.panes[idx];
             let local_like = p.local_like();
+            let dragging_here: BTreeSet<String> = app.drag.as_ref().filter(|d| d.side == idx && d.dir == p.path).map(|d| d.items.iter().map(|i| i.name.clone()).collect()).unwrap_or_default();
+            let mut targets: Vec<(Rect, DropTarget)> = Vec::new();
             let out = sa.show_rows(&mut child, row_h, rows, |ui, range| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 for row in range {
@@ -1217,49 +2131,57 @@ impl App {
                         let Some(&i) = shown.get(row * cols + col) else { break };
                         let e = &p.entries[i];
                         let cell = Rect::from_min_size(Pos2::new(row_rect.left() + 8.0 + col as f32 * ICON_CELL.x, row_rect.top()), ICON_CELL);
-                        let resp = ui.interact(cell.shrink(2.0), ui.scope_id().with(("icon", i)), Sense::click());
+                        let resp = ui.interact(cell.shrink(2.0), ui.scope_id().with(("icon", i)), Sense::click_and_drag());
                         let painter = ui.painter();
                         let selected = p.selected.contains(&e.name);
-                        let icon_c = Pos2::new(cell.center().x, cell.top() + 30.0);
+                        let icon_c = Pos2::new(cell.center().x, cell.top() + 32.0);
+                        let icon_bg = Rect::from_center_size(icon_c, Vec2::splat(58.0));
                         if selected {
-                            let bg = Rect::from_center_size(icon_c, Vec2::splat(54.0));
-                            painter.rect_filled(bg, CornerRadius::same(6), Color32::from_rgb(0xE2, 0xE2, 0xE6));
+                            painter.rect_filled(icon_bg, CornerRadius::same(8), Color32::from_rgb(0xE2, 0xE2, 0xE6));
                         } else if resp.hovered() {
-                            let bg = Rect::from_center_size(icon_c, Vec2::splat(54.0));
-                            painter.rect_filled(bg, CornerRadius::same(6), Color32::from_rgb(0xF0, 0xF0, 0xF3));
+                            painter.rect_filled(icon_bg, CornerRadius::same(8), Color32::from_rgb(0xF2, 0xF2, 0xF5));
+                        }
+                        if e.is_dir && !dragging_here.contains(&e.name) {
+                            let t = DropTarget::Folder { side: idx, path: vfs::join(&p.path, &e.name) };
+                            if app.drag.is_some() && app.drop_hover.as_ref() == Some(&t) {
+                                painter.rect_stroke(icon_bg, CornerRadius::same(8), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+                            }
+                            targets.push((cell, t));
                         }
                         if e.is_dir {
-                            paint_folder_sized(painter, icon_c, 2.8, FOLDER);
+                            paint_folder_sized(painter, icon_c, 2.9, false);
                         } else {
                             paint_file_big(painter, icon_c, &e.name);
                         }
                         if e.link {
                             paint_link_badge(painter, icon_c + Vec2::new(-14.0, 15.0), 1.6);
                         }
-                        // name: two lines at most, with a pill when selected
-                        let mut job = egui::text::LayoutJob::simple(
-                            e.name.clone(),
-                            FontId::proportional(12.0),
-                            if selected && is_active { Color32::WHITE } else { TEXT },
-                            ICON_CELL.x - 8.0,
-                        );
+                        let mut job = egui::text::LayoutJob::simple(e.name.clone(), FontId::proportional(12.0), if selected && is_active { Color32::WHITE } else { TEXT }, ICON_CELL.x - 8.0);
                         job.wrap.max_rows = 2;
                         job.wrap.break_anywhere = true;
                         job.halign = egui::Align::Center;
                         let galley = painter.layout_job(job);
                         let gsize = galley.size();
-                        let top = cell.top() + 60.0;
+                        let top = cell.top() + 64.0;
                         let text_rect = Rect::from_min_size(Pos2::new(cell.center().x - gsize.x / 2.0, top), gsize);
                         if selected {
-                            painter.rect_filled(text_rect.expand2(Vec2::new(4.0, 1.0)), CornerRadius::same(4), if is_active { SEL_ACTIVE } else { SEL_INACTIVE });
+                            painter.rect_filled(text_rect.expand2(Vec2::new(5.0, 1.0)), CornerRadius::same(5), if is_active { SEL_ACTIVE } else { SEL_INACTIVE });
                         }
                         painter.galley(Pos2::new(cell.center().x, top), galley, TEXT);
                         if !e.tags.is_empty() {
                             let n = e.tags.len().min(4) as f32;
                             paint_tags(painter, cell.center().x - (n - 1.0) * 3.0, text_rect.bottom() + 6.0, &e.tags);
                         }
+                        if resp.drag_started() {
+                            let origin = ui.input(|inp| inp.pointer.press_origin()).unwrap_or(cell.center());
+                            if icon_bg.contains(origin) || text_rect.expand(4.0).contains(origin) {
+                                cmds.push(Cmd::StartDrag(e.name.clone()));
+                            } else {
+                                cmds.push(Cmd::StartMarquee(Pos2::new(origin.x, origin.y - body.top() + prev_off)));
+                            }
+                        }
                         if resp.double_clicked() {
-                            cmds.push(Cmd::Click(i, Modifiers::NONE, true));
+                            cmds.push(Cmd::Click(i, ui.input(|inp| inp.modifiers), true));
                         } else if resp.clicked() {
                             cmds.push(Cmd::Click(i, ui.input(|inp| inp.modifiers), false));
                         } else if resp.secondary_clicked() {
@@ -1270,18 +2192,41 @@ impl App {
                     }
                 }
             });
-            child.ctx().data_mut(|d| d.insert_temp(off_id, out.state.unclamped_offset().y));
+            off = out.state.clamped_offset().y;
+            ui.ctx().data_mut(|d| d.insert_temp(off_id, off));
+            self.drop_targets.extend(targets);
+        }
+        if bg.drag_started() {
+            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(body.min);
+            cmds.push(Cmd::StartMarquee(Pos2::new(origin.x, origin.y - body.top() + prev_off)));
         }
         if bg.clicked() {
             cmds.push(Cmd::BgClick);
         }
         let app: &App = self;
         bg.context_menu(|ui| background_menu(ui, app, cmds));
+
+        if marquee_here && !shown.is_empty() {
+            if let (Some(m), Some(pt)) = (&self.marquee, pointer) {
+                let cur = Pos2::new(pt.x, pt.y - body.top() + off);
+                let band = Rect::from_two_pos(m.start, cur);
+                let mut sel = m.base.clone();
+                for (k, &i) in shown.iter().enumerate() {
+                    let (r, c) = (k / cols, k % cols);
+                    let cell = Rect::from_min_size(Pos2::new(body.left() + 8.0 + c as f32 * ICON_CELL.x, r as f32 * row_h), ICON_CELL).shrink2(Vec2::new(14.0, 6.0));
+                    if band.intersects(cell) {
+                        sel.insert(self.panes[idx].entries[i].name.clone());
+                    }
+                }
+                let screen = Rect::from_two_pos(Pos2::new(m.start.x, m.start.y + body.top() - off), pt);
+                ui.painter_at(body).rect(screen, CornerRadius::same(2), ACCENT.gamma_multiply(0.12), Stroke::new(1.0, ACCENT.gamma_multiply(0.7)), StrokeKind::Inside);
+                self.panes[idx].selected = sel;
+            }
+        }
     }
 
     fn column_view(&mut self, ui: &mut egui::Ui, idx: usize, body: Rect, cmds: &mut Vec<Cmd>) {
         let is_active = self.active == idx;
-        ui.painter().rect_filled(body, CornerRadius::ZERO, LIST_BG);
         let show_hidden = self.show_hidden();
         // the folders from the top down to here, then a preview of the selected folder
         let path = self.panes[idx].path.clone();
@@ -1310,7 +2255,6 @@ impl App {
             }
         }
         if visible.len() == 1 || self.panes[idx].error.is_some() {
-            // nothing around: the same placeholders as the list view
             let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("cols-ph", idx)).max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
             let shown = self.panes[idx].visible(show_hidden, &self.filter);
             if self.pane_placeholder(&mut child, idx, shown.is_empty()) {
@@ -1321,6 +2265,7 @@ impl App {
         let app: &App = self;
         let p = &app.panes[idx];
         let local_like = p.local_like();
+        let mut targets: Vec<(Rect, DropTarget)> = Vec::new();
         for (k, (dir, is_preview)) in visible.iter().enumerate() {
             let col = Rect::from_min_size(Pos2::new(body.left() + k as f32 * COLUMN_W, body.top()), Vec2::new(COLUMN_W, body.height()));
             let col = if k == visible.len() - 1 { col.with_max_x(body.right()) } else { col };
@@ -1363,6 +2308,9 @@ impl App {
                     cmds.push(Cmd::Nav(dir.clone()));
                 }
             }
+            if is_current {
+                col_bg.context_menu(|ui| background_menu(ui, app, cmds));
+            }
             let mut sa = egui::ScrollArea::vertical().id_salt(("colsa", idx, dir.as_str())).auto_shrink([false, false]);
             if is_current && p.scroll_to_cursor {
                 if let Some(pos) = p.cursor.and_then(|c| current_shown.iter().position(|&i| i == c)) {
@@ -1371,7 +2319,6 @@ impl App {
             }
             if !is_current {
                 if let Some(pos) = next_on_path.as_ref().and_then(|n| rows.iter().position(|(_, e)| &e.name == n)) {
-                    // keep the highlighted folder in sight the first time
                     let key = ui.scope_id().with(("col-scrolled", idx, dir.as_str()));
                     if !ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
                         sa = sa.vertical_scroll_offset((pos as f32 * ROW_H - col.height() / 3.0).max(0.0));
@@ -1383,54 +2330,81 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for r in range {
                     let (i, e) = &rows[r];
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click_and_drag());
                     let painter = ui.painter();
                     let selected = if is_current { p.selected.contains(&e.name) } else { next_on_path.as_deref() == Some(e.name.as_str()) };
                     let strong = selected && is_current && is_active;
+                    let pill = rect.shrink2(Vec2::new(6.0, 0.5));
                     if selected {
-                        painter.rect_filled(rect.shrink2(Vec2::new(4.0, 0.5)), CornerRadius::same(4), if strong { SEL_ACTIVE } else { SEL_INACTIVE });
+                        painter.rect_filled(pill, CornerRadius::same(5), if strong { SEL_ACTIVE } else { SEL_INACTIVE });
+                    }
+                    let dragged = app.drag.as_ref().map(|d| d.side == idx && d.items.iter().any(|it| it.path == vfs::join(dir, &e.name))).unwrap_or(false);
+                    if is_current && e.is_dir && !dragged {
+                        let t = DropTarget::Folder { side: idx, path: vfs::join(dir, &e.name) };
+                        if app.drag.is_some() && app.drop_hover.as_ref() == Some(&t) {
+                            painter.rect_stroke(pill, CornerRadius::same(5), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+                        }
+                        targets.push((rect, t));
                     }
                     let txt = if strong { Color32::WHITE } else { TEXT };
-                    let ic = Pos2::new(rect.left() + 18.0, rect.center().y);
+                    let ic = Pos2::new(rect.left() + 20.0, rect.center().y);
                     if e.is_dir {
-                        paint_folder(painter, ic, if strong { Color32::from_rgb(0xB8, 0xDA, 0xFA) } else { FOLDER });
+                        paint_folder(painter, ic, strong);
                     } else {
                         paint_file(painter, ic);
                     }
-                    let name_rect = Rect::from_x_y_ranges(rect.left() + 34.0..=rect.right() - 22.0, rect.y_range());
+                    let name_rect = Rect::from_x_y_ranges(rect.left() + 36.0..=rect.right() - 22.0, rect.y_range());
                     let color = if e.hidden() { txt.gamma_multiply(0.55) } else { txt };
                     painter.with_clip_rect(name_rect).text(Pos2::new(name_rect.left(), rect.center().y), Align2::LEFT_CENTER, &e.name, FontId::proportional(13.0), color);
                     if e.is_dir {
-                        painter.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::CENTER_CENTER, "›", FontId::proportional(14.0), if strong { Color32::WHITE } else { TEXT_DIM });
+                        chevron(painter, Pos2::new(rect.right() - 14.0, rect.center().y), false, if strong { Color32::WHITE } else { TEXT_DIM });
                     } else if !e.tags.is_empty() {
                         paint_tags(painter, rect.right() - 14.0 - 6.0 * (e.tags.len().min(4) as f32 - 1.0), rect.center().y, &e.tags);
                     }
                     if is_current {
+                        if resp.drag_started() {
+                            cmds.push(Cmd::StartDrag(e.name.clone()));
+                        }
                         if resp.double_clicked() {
-                            cmds.push(Cmd::Click(*i, Modifiers::NONE, true));
+                            cmds.push(Cmd::Click(*i, ui.input(|inp| inp.modifiers), true));
                         } else if resp.clicked() {
                             cmds.push(Cmd::Click(*i, ui.input(|inp| inp.modifiers), false));
                         } else if resp.secondary_clicked() {
                             cmds.push(Cmd::RightClick(*i));
                         }
                         resp.context_menu(|ui| entry_menu(ui, app, e, local_like, cmds));
-                    } else if resp.clicked() || resp.double_clicked() {
-                        cmds.push(Cmd::ColClick { dir: dir.clone(), name: e.name.clone(), is_dir: e.is_dir, double: resp.double_clicked() });
+                    } else {
+                        if resp.clicked() || resp.double_clicked() {
+                            cmds.push(Cmd::ColClick { dir: dir.clone(), name: e.name.clone(), is_dir: e.is_dir, double: resp.double_clicked() });
+                        }
+                        if e.is_dir {
+                            let full = vfs::join(dir, &e.name);
+                            resp.context_menu(|ui| {
+                                if ui.button("Open in New Tab").clicked() {
+                                    cmds.push(Cmd::OpenFolderTab(full.clone(), false));
+                                    ui.close();
+                                }
+                                if ui.button("Open in Other Pane").clicked() {
+                                    cmds.push(Cmd::OpenFolderTab(full.clone(), true));
+                                    ui.close();
+                                }
+                            });
+                        }
                     }
                 }
             });
         }
-        let _ = &mut self.panes[idx];
+        self.drop_targets.extend(targets);
     }
 
-    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
         let mut stop: Option<u64> = None;
         for j in &self.jobs {
             if j.quiet && j.finished.is_none() && j.started.elapsed() < std::time::Duration::from_millis(700) {
                 continue;
             }
             ui.horizontal(|ui| {
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 let frac = if j.total > 0 {
                     j.done as f32 / j.total as f32
                 } else if j.finished.is_some() {
@@ -1445,7 +2419,7 @@ impl App {
                     None => j.current.clone(),
                 };
                 ui.label(egui::RichText::new(&j.title).size(12.0).color(TEXT));
-                ui.add(egui::ProgressBar::new(frac).desired_width(180.0).desired_height(8.0));
+                ui.add(egui::ProgressBar::new(frac).desired_width(180.0).desired_height(6.0));
                 if j.finished.is_none() && ui.small_button("✕").on_hover_text("Stop").clicked() {
                     stop = Some(j.id);
                 }
@@ -1460,35 +2434,170 @@ impl App {
                 j.cancel.store(true, Ordering::Relaxed);
             }
         }
+        // Finder's status line: "31 items, 313.86 GB available"
         let p = &self.panes[self.active];
-        let shown = p.visible(self.show_hidden(), &self.filter).len();
-        let sel = p.selected.len();
-        let sel_size: u64 = p.entries.iter().filter(|e| p.selected.contains(&e.name)).filter_map(|e| p.entry_size(e)).sum();
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            let side = if self.active == 0 { "Left" } else { "Right" };
-            let mut text = format!("{side} pane · {shown} items");
-            if sel > 0 {
-                text += &format!(" · {sel} selected");
-                if sel_size > 0 {
-                    text += &format!(" ({})", human_size(sel_size));
+        let mut text = if p.blank {
+            "No tabs open".to_string()
+        } else {
+            let shown = p.visible(self.show_hidden(), &self.filter).len();
+            let sel = p.selected.len();
+            let mut t = if sel > 0 {
+                let size: u64 = p.entries.iter().filter(|e| p.selected.contains(&e.name)).filter_map(|e| p.entry_size(e)).sum();
+                let sz = if size > 0 { format!(" ({})", human_size(size)) } else { String::new() };
+                format!("{sel} of {shown} selected{sz}")
+            } else {
+                format!("{shown} item{}", if shown == 1 { "" } else { "s" })
+            };
+            if !p.is_remote() {
+                if let Some(free) = crate::mac::free_space(std::path::Path::new(&p.path)) {
+                    t += &format!(", {} available", human_size(free));
                 }
-            }
-            if let Some(f) = &p.server {
-                text += &format!(" · {} · {}", f.protocol.title(), if f.username.is_empty() { f.host.clone() } else { format!("{}@{}", f.username, f.host) });
+            } else if let Some(f) = &p.server {
+                t += &format!(" · {} · {}", f.protocol.title(), if f.username.is_empty() { f.host.clone() } else { format!("{}@{}", f.username, f.host) });
                 if !f.encoding.is_empty() {
-                    text += &format!(" · {}", crate::favorites::encoding_title(&f.encoding));
+                    t += &format!(" · {}", crate::favorites::encoding_title(&f.encoding));
                 }
             }
-            if self.sync_browsing {
-                text += " · ⇆ Sync Browsing on";
-            }
+            t
+        };
+        if self.sync_browsing {
+            text += " · Mirror on";
+        }
+        ui.vertical_centered(|ui| {
+            ui.add_space(4.0);
             ui.label(egui::RichText::new(text).size(11.5).color(TEXT_DIM));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new("Tab switch pane · ⌘T tab · Space Quick Look · ⌘P Quick Open · F5 copy · F6 move").size(11.0).color(TEXT_DIM));
-            });
         });
+    }
+
+    /// The panes' rectangles in the area they share, and the divider between them.
+    fn layout_panes(&mut self, ui: &mut egui::Ui) {
+        let r = ui.max_rect();
+        let s = &self.settings;
+        if s.single_pane {
+            let a = self.active;
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", a)).max_rect(r));
+            child.set_clip_rect(r);
+            self.pane(&mut child, a);
+            return;
+        }
+        let vertical = s.split == Split::Vertical;
+        let total = if vertical { r.width() } else { r.height() };
+        let first = (total * s.split_ratio.clamp(0.15, 0.85)).floor();
+        let (a, b, line) = if vertical {
+            let a = Rect::from_min_size(r.min, Vec2::new(first, r.height()));
+            let b = Rect::from_min_max(Pos2::new(a.right() + 1.0, r.top()), r.max);
+            (a, b, [Pos2::new(a.right() + 0.5, r.top()), Pos2::new(a.right() + 0.5, r.bottom())])
+        } else {
+            let a = Rect::from_min_size(r.min, Vec2::new(r.width(), first));
+            let b = Rect::from_min_max(Pos2::new(r.left(), a.bottom() + 1.0), r.max);
+            (a, b, [Pos2::new(r.left(), a.bottom() + 0.5), Pos2::new(r.right(), a.bottom() + 0.5)])
+        };
+        for (i, rect) in [(0usize, a), (1usize, b)] {
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", i)).max_rect(rect));
+            child.set_clip_rect(rect);
+            self.pane(&mut child, i);
+        }
+        ui.painter().line_segment(line, Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD0, 0xD4)));
+        // drag the divider to share the space differently
+        let hit = Rect::from_two_pos(line[0], line[1]).expand(3.0);
+        let resp = ui.interact(hit, ui.scope_id().with("divider"), Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(if vertical { egui::CursorIcon::ResizeColumn } else { egui::CursorIcon::ResizeRow });
+        }
+        if resp.dragged() {
+            if let Some(pt) = ui.ctx().pointer_latest_pos() {
+                let v = if vertical { (pt.x - r.left()) / r.width() } else { (pt.y - r.top()) / r.height() };
+                self.settings.split_ratio = v.clamp(0.15, 0.85);
+                self.settings_changed();
+            }
+        }
+        if resp.double_clicked() {
+            self.settings.split_ratio = 0.5;
+            self.settings_changed();
+        }
+    }
+
+    /// Ends drags and rubber bands, and draws what is being dragged under the pointer.
+    fn finish_pointer(&mut self, ctx: &egui::Context) {
+        let pointer = ctx.pointer_latest_pos();
+        self.drop_hover = pointer.and_then(|pt| self.drop_targets.iter().rev().find(|(r, _)| r.contains(pt)).map(|(_, t)| t.clone()));
+        let released = ctx.input(|i| i.pointer.any_released() || !i.pointer.any_down());
+        if self.marquee.is_some() && released {
+            self.marquee = None;
+        }
+        if let Some((_, uid)) = self.tab_drag {
+            // where the tab would go: a place in a tab bar, or the end of the pane under the pointer
+            let mut drop: Option<(usize, usize, Option<f32>)> = None;
+            if let Some(pt) = pointer {
+                if let Some((side, bar)) = self.tab_bars.iter().find(|(_, r)| r.expand2(Vec2::new(0.0, 6.0)).contains(pt)).copied() {
+                    let mine: Vec<&(usize, usize, Rect)> = self.tab_slots.iter().filter(|(s, _, _)| *s == side).collect();
+                    let at = mine.iter().filter(|(_, _, r)| r.center().x < pt.x).count();
+                    // pinned tabs stay in front: the line shows where the tab will really go
+                    let pinned_tab = self.panes.all().find(|t| t.uid == uid).map(|t| t.pinned).unwrap_or(false);
+                    let n_pinned = self.panes.sides[side].tabs.iter().filter(|t| t.pinned && !t.blank).count();
+                    let at = if pinned_tab { at.min(n_pinned) } else { at.max(n_pinned) }.min(mine.len());
+                    let x = if at == 0 {
+                        mine.first().map(|(_, _, r)| r.left()).unwrap_or(bar.left())
+                    } else {
+                        mine[at - 1].2.right()
+                    };
+                    drop = Some((side, at, Some(x)));
+                    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("tab-insert")));
+                    painter.line_segment([Pos2::new(x, bar.top() + 3.0), Pos2::new(x, bar.bottom() - 3.0)], Stroke::new(2.5, ACCENT));
+                } else if let Some(s) = self.hover_pane.filter(|s| Some(*s) != self.panes.side_of(uid)) {
+                    // anywhere else over the other pane (an empty one too): its last tab
+                    let n = self.panes.sides[s].tabs.len();
+                    drop = Some((s, n, None));
+                }
+            }
+            if released {
+                self.tab_drag = None;
+                if let (Some((to, at, _)), Some(from)) = (drop, self.panes.side_of(uid)) {
+                    if let Some(index) = self.panes.sides[from].tabs.iter().position(|t| t.uid == uid) {
+                        let same_place = from == to && (at == index || at == index + 1);
+                        if !same_place {
+                            self.move_tab(from, index, to, at);
+                        }
+                    }
+                }
+            } else if let Some(pt) = pointer {
+                let name = self.panes.all().find(|t| t.uid == uid).map(|t| t.tab_name()).unwrap_or_default();
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tab-ghost")));
+                let galley = painter.layout_no_wrap(name, FontId::proportional(12.0), TEXT);
+                let r = Rect::from_min_size(pt + Vec2::new(10.0, 8.0), galley.size() + Vec2::new(34.0, 10.0));
+                painter.rect(r, CornerRadius::same(6), TAB_CUR, Stroke::new(1.0, Color32::from_rgb(0xC8, 0xC8, 0xCC)), StrokeKind::Inside);
+                paint_folder(&painter, Pos2::new(r.left() + 14.0, r.center().y), false);
+                painter.galley(Pos2::new(r.left() + 26.0, r.top() + 5.0), galley, TEXT);
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                ctx.request_repaint();
+            }
+        }
+        #[cfg(test)]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("test-tabs"), (self.tab_slots.clone(), self.tab_bars.clone())));
+        self.tab_slots.clear();
+        self.tab_bars.clear();
+        if let Some(d) = &self.drag {
+            if released {
+                let target = self.drop_hover.clone();
+                let mods = ctx.input(|i| i.modifiers);
+                self.finish_drag(target, mods);
+            } else if let Some(pt) = pointer {
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag-ghost")));
+                let text = if d.items.len() == 1 { d.items[0].name.clone() } else { format!("{} items", d.items.len()) };
+                let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), Color32::WHITE);
+                let r = Rect::from_min_size(pt + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(38.0, 10.0));
+                painter.rect_filled(r, CornerRadius::same(8), ACCENT.gamma_multiply(0.92));
+                if d.items[0].is_dir {
+                    paint_folder(&painter, Pos2::new(r.left() + 15.0, r.center().y), true);
+                } else {
+                    paint_file(&painter, Pos2::new(r.left() + 15.0, r.center().y));
+                }
+                painter.galley(Pos2::new(r.left() + 30.0, r.top() + 5.0), galley, Color32::WHITE);
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                ctx.request_repaint();
+            }
+        }
+        self.drop_targets.clear();
     }
 
     fn screenshot_tick(&mut self, ctx: &egui::Context) {
@@ -1505,24 +2614,21 @@ impl App {
         let shot_at = 120.max(40 + 20 * steps.len() as u64 + 40);
         if self.frames >= 40 && (self.frames - 40) % 20 == 0 && ((self.frames - 40) / 20) < steps.len() as u64 {
             let step = steps[((self.frames - 40) / 20) as usize].as_str();
-            {
-                if let Some(side) = step.strip_prefix("side") {
-                    self.active = side.parse().unwrap_or(0).min(1);
-                } else if let Some(dir) = step.strip_prefix("go:") {
-                    // go:/some/dir#name selects `name` once the folder is listed
-                    let (dir, sel) = match dir.split_once('#') {
-                        Some((d, n)) => (d, Some(n.to_string())),
-                        None => (dir, None),
-                    };
-                    self.navigate(self.active, dir.to_string(), true, sel);
-                } else if let Some(name) = step.strip_prefix("sel:") {
-                    let a = self.active;
-                    self.panes[a].select_only(name);
-                } else if let Some(act) = Action::ALL.iter().find(|x| format!("{x:?}") == step) {
-                    self.run_action(*act);
-                } else {
-                    eprintln!("screenshot: unknown step {step}");
-                }
+            if let Some(side) = step.strip_prefix("side") {
+                self.active = side.parse().unwrap_or(0).min(1);
+            } else if let Some(dir) = step.strip_prefix("go:") {
+                let (dir, sel) = match dir.split_once('#') {
+                    Some((d, n)) => (d, Some(n.to_string())),
+                    None => (dir, None),
+                };
+                self.navigate(self.active, dir.to_string(), true, sel);
+            } else if let Some(name) = step.strip_prefix("sel:") {
+                let a = self.active;
+                self.panes[a].select_only(name);
+            } else if let Some(act) = Action::ALL.iter().find(|x| format!("{x:?}") == step) {
+                self.run_action(*act);
+            } else {
+                eprintln!("screenshot: unknown step {step}");
             }
         }
         if self.frames >= shot_at && !self.shot_sent {
@@ -1549,16 +2655,96 @@ impl App {
             })));
         }
     }
+
+    /// Menu clicks and menu shortcuts.
+    fn menu_events(&mut self, ctx: &egui::Context) {
+        let Some(m) = &self.menu else { return };
+        for cmd in m.poll() {
+            use crate::menu::MenuCmd;
+            match cmd {
+                MenuCmd::Quit => {
+                    if self.screenshot.is_none() {
+                        self.settings.save();
+                        self.sidebar.save();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                // while a dialog is open the menu only offers Quit and the window commands
+                _ if self.dialog.is_some() => {}
+                MenuCmd::Act(a) => self.fire(a),
+                MenuCmd::Sidebar(g, i) => {
+                    if self.once(format!("side:{g}:{i}")) {
+                        if let Some(it) = self.sidebar.groups.get(g).and_then(|x| x.items.get(i)).cloned() {
+                            let a = self.active;
+                            self.open_sidebar_item(a, &it, false);
+                        }
+                    }
+                }
+                MenuCmd::Workspace(i) => {
+                    if let Some(w) = self.workspaces.get(i).cloned() {
+                        self.open_workspace(&w);
+                    }
+                }
+                MenuCmd::DeleteWorkspace(i) => {
+                    if i < self.workspaces.len() {
+                        self.workspaces.remove(i);
+                        crate::settings::save_workspaces(&self.workspaces);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame_ui(ui);
+    }
+}
+
+impl App {
+    /// One frame of the whole window.
+    pub fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll();
+        // a dialog waiting for its turn opens before any keys reach what is behind it
+        if self.dialog.is_none() {
+            self.dialog = self.waiting_dialogs.pop_front();
+        }
+        self.menu_events(&ctx);
+        // the mouse's back and forward buttons (and the swipes mouse tools send for them),
+        // for the pane under the pointer
+        // One step per frame at most: a folder's path changes only once its listing
+        // arrives, so several steps at once would go back from the same place twice.
+        let (back, fwd) = crate::mac::take_nav();
+        if back != fwd && self.dialog.is_none() {
+            let side = self.hover_pane.unwrap_or(self.active);
+            if back > fwd {
+                self.go_back(side);
+            } else {
+                self.go_forward(side);
+            }
+        }
+        // Tab switches panes here: with nothing focused, egui would also hand the keyboard
+        // to the first text field or button (which turns the menu shortcuts off)
+        let tab = ctx.input(|i| i.key_pressed(egui::Key::Tab));
+        if tab && self.dialog.is_none() && ctx.memory(|m| m.focused().is_none()) {
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        self.hover_pane = None;
         self.keys(&ctx);
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
-            self.upload_dropped(dropped);
+            // into the pane under the pointer, else the active one
+            let side = self.drop_hover.as_ref().and_then(|t| match t {
+                DropTarget::Pane(s) | DropTarget::Folder { side: s, .. } => Some(*s),
+                _ => None,
+            });
+            self.upload_dropped(side.unwrap_or(self.active), dropped);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.screenshot.is_none() {
+            self.settings.save();
+            self.sidebar.save();
         }
         if !self.jobs.is_empty() || self.panes.all().any(|p| p.loading.is_some() || !p.sizing.is_empty() || !p.cols_pending.is_empty()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1567,37 +2753,246 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
 
-        egui::Panel::top("menubar")
-            .frame(egui::Frame::new().fill(BAR_BG).inner_margin(egui::Margin::symmetric(6, 2)))
-            .show(ui, |ui| self.menu_bar(ui));
+        if !self.settings.sidebar_hidden {
+            let w = self.settings.sidebar_width.clamp(140.0, 400.0);
+            let resp = egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(w)
+                .size_range(140.0..=400.0)
+                .frame(egui::Frame::new().fill(SIDEBAR_BG).stroke(Stroke::new(1.0, Color32::from_rgb(0xDD, 0xDD, 0xE0))))
+                .show(ui, |ui| self.sidebar(ui));
+            let nw = resp.response.rect.width();
+            if (nw - self.settings.sidebar_width).abs() > 0.5 {
+                self.settings.sidebar_width = nw;
+                self.settings_changed();
+            }
+        }
         egui::Panel::top("toolbar")
-            .exact_size(40.0)
-            .frame(egui::Frame::new().fill(BAR_BG).stroke(Stroke::new(1.0, LINE)))
+            .exact_size(TOOLBAR_H)
+            .frame(egui::Frame::new().fill(TOOLBAR_BG).stroke(Stroke::new(1.0, Color32::from_rgb(0xE6, 0xE6, 0xE8))))
             .show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status")
-            .frame(egui::Frame::new().fill(BAR_BG).stroke(Stroke::new(1.0, LINE)).inner_margin(egui::Margin::symmetric(0, 5)))
-            .show(ui, |ui| self.bottom_bar(ui));
-        egui::Panel::left("sidebar")
-            .exact_size(SIDEBAR_W)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(SIDEBAR_BG).stroke(Stroke::new(1.0, LINE)))
-            .show(ui, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| {
-            let r = ui.max_rect();
-            let half = ((r.width() - 1.0) / 2.0).floor();
-            let left = Rect::from_min_size(r.min, Vec2::new(half, r.height()));
-            let right = Rect::from_min_max(Pos2::new(left.right() + 1.0, r.top()), r.max);
-            ui.painter().line_segment(
-                [Pos2::new(left.right() + 0.5, r.top()), Pos2::new(left.right() + 0.5, r.bottom())],
-                Stroke::new(1.0, LINE),
-            );
-            for (i, rect) in [(0usize, left), (1usize, right)] {
-                let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("pane", i)).max_rect(rect));
-                child.set_clip_rect(rect);
-                self.pane(&mut child, i);
-            }
-        });
+            .frame(egui::Frame::new().fill(TOOLBAR_BG).stroke(Stroke::new(1.0, Color32::from_rgb(0xE6, 0xE6, 0xE8))).inner_margin(egui::Margin::symmetric(0, 3)))
+            .show(ui, |ui| self.status_bar(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| self.layout_panes(ui));
+        let had_dialog = self.dialog.is_some();
         crate::dialogs::show(self, &ctx);
+        // the next waiting dialog shows on the next frame, without waiting for input
+        if self.dialog.is_none() && !self.waiting_dialogs.is_empty() {
+            ctx.request_repaint();
+        }
+        // a dialog that just closed takes the keyboard with it, so the menu shortcuts and
+        // the panes have it again right away
+        if had_dialog && self.dialog.is_none() {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
+        self.finish_pointer(&ctx);
+        // the menu bar's shortcuts stay off while a dialog or a text field has the keyboard
+        let keys_on = self.dialog.is_none() && ctx.memory(|m| m.focused().is_none());
+        if let Some(mut m) = self.menu.take() {
+            m.sync(self, keys_on);
+            self.menu = Some(m);
+        }
         self.screenshot_tick(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A home folder of its own, so the test never reads or writes the person's settings.
+    fn test_app() -> (egui::Context, App) {
+        let home = std::env::temp_dir().join(format!("flyexplorer-ui-test-{}", std::process::id()));
+        for d in ["Desktop", "Documents", "Downloads", "work/a", "work/b"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("work/one.txt"), "1").unwrap();
+        // SAFETY: set before anything else in this test process reads HOME
+        unsafe { std::env::set_var("HOME", &home) };
+        let ctx = egui::Context::default();
+        let app = App::with_ctx(ctx.clone(), Some(home.join("never.png")));
+        (ctx, app)
+    }
+
+    fn frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1240.0, 760.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    fn click(ctx: &egui::Context, app: &mut App, at: Pos2) {
+        frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+        frame(ctx, app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        frame(ctx, app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        frame(ctx, app, vec![]);
+    }
+
+    fn drag(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) {
+        frame(ctx, app, vec![egui::Event::PointerMoved(from)]);
+        frame(ctx, app, vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for k in 1..=10 {
+            let p = from + (to - from) * (k as f32 / 10.0);
+            frame(ctx, app, vec![egui::Event::PointerMoved(p)]);
+        }
+        frame(ctx, app, vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        frame(ctx, app, vec![]);
+    }
+
+    /// Runs frames until `done` holds (folder listings arrive from other threads).
+    fn wait(ctx: &egui::Context, app: &mut App, done: impl Fn(&App) -> bool) -> bool {
+        for _ in 0..100 {
+            if done(app) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            frame(ctx, app, vec![]);
+        }
+        done(app)
+    }
+
+    #[test]
+    fn window_interactions() {
+        let (ctx, mut app) = test_app();
+        app.settings.split = Split::Vertical;
+        app.settings.single_pane = false;
+        app.settings.sidebar_hidden = false;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+
+        // ---- a folder in the sidebar opens with one click
+        let rows: Vec<(Rect, usize, Option<usize>)> = ctx.data(|d| d.get_temp(egui::Id::unique("test-sidebar-rows"))).expect("sidebar drawn");
+        let (g, i) = app
+            .sidebar
+            .groups
+            .iter()
+            .enumerate()
+            .find_map(|(g, grp)| grp.items.iter().position(|it| matches!(it, SItem::Folder { path, .. } if path.ends_with("/Desktop"))).map(|i| (g, i)))
+            .expect("Desktop in the sidebar");
+        let row = rows.iter().find(|(_, gg, ii)| *gg == g && *ii == Some(i)).expect("Desktop row drawn").0;
+        app.active = 0;
+        click(&ctx, &mut app, row.center());
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].path.ends_with("/Desktop")), "sidebar click didn't open Desktop: {}", app.panes[0].path);
+
+        // ---- a group header folds its group
+        let header = rows.iter().find(|(_, gg, ii)| *gg == g && ii.is_none()).unwrap().0;
+        click(&ctx, &mut app, header.center());
+        assert!(app.sidebar.groups[g].collapsed, "header click didn't fold the group");
+        click(&ctx, &mut app, header.center());
+        assert!(!app.sidebar.groups[g].collapsed);
+
+        // ---- dragging a tab onto the other pane's tab bar moves it there
+        app.new_tab(0);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.panes.sides[0].tabs.len(), 2);
+        type Tabs = (Vec<(usize, usize, Rect)>, Vec<(usize, Rect)>);
+        let (slots, bars): Tabs = ctx.data(|d| d.get_temp(egui::Id::unique("test-tabs"))).unwrap();
+        let first_tab = slots.iter().find(|(s, i, _)| *s == 0 && *i == 0).unwrap().2;
+        let other_bar = bars.iter().find(|(s, _)| *s == 1).unwrap().1;
+        let moved_uid = app.panes.sides[0].tabs[0].uid;
+        drag(&ctx, &mut app, first_tab.center(), Pos2::new(other_bar.right() - 60.0, other_bar.center().y));
+        assert_eq!(app.panes.sides[0].tabs.len(), 1, "tab didn't leave pane 1");
+        assert!(app.panes.sides[1].tabs.iter().any(|t| t.uid == moved_uid), "tab didn't arrive in pane 2");
+
+        // ---- dragging a column edge resizes the two columns next to it
+        app.panes[0].view = ViewMode::List;
+        let before = app.settings.col_widths;
+        frame(&ctx, &mut app, vec![]);
+        let pane_w = 1240.0 - app.settings.sidebar_width;
+        let _ = pane_w;
+        // the Size column's left edge sits right of Date: find it from the layout
+        let left = app.settings.sidebar_width;
+        let pane = Rect::from_min_max(Pos2::new(left, TOOLBAR_H), Pos2::new(left + (1240.0 - left) * app.settings.split_ratio, 760.0));
+        let head = Rect::from_min_size(Pos2::new(pane.left(), pane.top() + TAB_H + PATHBAR_H), Vec2::new(pane.width(), HEAD_H));
+        let c = columns(head, before);
+        if let Some(size) = c.size {
+            let edge = Pos2::new(size.left() - 5.0, head.center().y);
+            drag(&ctx, &mut app, edge, edge + Vec2::new(-30.0, 0.0));
+            let after = app.settings.col_widths;
+            if c.date.is_some() {
+                assert!((after[0] - (before[0] - 30.0)).abs() < 2.0 && (after[1] - (before[1] + 30.0)).abs() < 2.0, "{before:?} -> {after:?}");
+            } else {
+                assert!((after[1] - (before[1] + 30.0)).abs() < 2.0, "{before:?} -> {after:?}");
+            }
+        }
+
+        // ---- widths too narrow (a hand-edited settings.json) don't panic a resize
+        app.settings.col_widths = [40.0, 40.0, 120.0];
+        frame(&ctx, &mut app, vec![]);
+        let c = columns(head, app.settings.col_widths);
+        if let Some(size) = c.size {
+            let edge = Pos2::new(size.left() - 5.0, head.center().y);
+            drag(&ctx, &mut app, edge, edge + Vec2::new(-400.0, 0.0));
+            drag(&ctx, &mut app, edge, edge + Vec2::new(400.0, 0.0));
+        }
+        assert!(app.settings.col_widths.iter().all(|w| *w >= MIN_COL_W), "{:?}", app.settings.col_widths);
+
+        // ---- a pinned tab stays in front of the others when dragged behind them
+        let n = app.panes.sides[1].tabs.len();
+        assert!(n >= 2);
+        app.toggle_pin(1, 0);
+        let pinned_uid = app.panes.sides[1].tabs[0].uid;
+        app.move_tab(1, 0, 1, n);
+        assert_eq!(app.panes.sides[1].tabs[0].uid, pinned_uid, "pinned tab left the front");
+        app.toggle_pin(1, 0);
+
+        // ---- a tab dropped on an empty pane's body lands there
+        app.close_all_tabs(0);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.panes[0].blank);
+        let (slots, _): Tabs = ctx.data(|d| d.get_temp(egui::Id::unique("test-tabs"))).unwrap();
+        let tab = slots.iter().find(|(s, _, _)| *s == 1).unwrap().2;
+        let uid = app.panes.sides[1].tabs[slots.iter().find(|(s, _, _)| *s == 1).unwrap().1].uid;
+        drag(&ctx, &mut app, tab.center(), pane.center());
+        assert!(app.panes.sides[0].tabs.iter().any(|t| t.uid == uid), "tab didn't land in the empty pane");
+
+        // ---- a drop onto a folder with the Ask setting: the job reads the folder (not this
+        // thread) and comes back to ask; a dialog that is open stays until it is closed
+        use crate::app::{local_conn, Dest};
+        use crate::jobs::{Item, Kind};
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let t = home.join("clash");
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("from")).unwrap();
+        std::fs::create_dir_all(t.join("to")).unwrap();
+        std::fs::write(t.join("from/x.txt"), "new").unwrap();
+        std::fs::write(t.join("to/x.txt"), "old").unwrap();
+        let s = |p: PathBuf| p.to_string_lossy().to_string();
+        let x = || vec![Item { path: s(t.join("from/x.txt")), name: "x.txt".into(), is_dir: false, size: Some(3), modified: None, to_name: None }];
+        let to = |dir: &str| Dest { conn: local_conn(), dir: s(t.join(dir)), title: dir.into(), local: true };
+        app.settings.policy = crate::settings::Policy::Ask;
+        app.dialog = Some(Dialog::Message("already open".into()));
+        let jobs_before = app.jobs.len();
+        app.transfer_items(Kind::Copy, local_conn(), s(t.join("from")), true, x(), to("to"), None);
+        assert_eq!(app.jobs.len(), jobs_before + 1, "the job should do the asking");
+        assert!(matches!(&app.dialog, Some(Dialog::Message(m)) if m == "already open"));
+        assert!(wait(&ctx, &mut app, |a| !a.waiting_dialogs.is_empty()), "no question came back");
+        assert!(matches!(&app.dialog, Some(Dialog::Message(m)) if m == "already open"), "the open dialog was replaced");
+        // closing it (Esc) brings the question up on the next frame
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        frame(&ctx, &mut app, vec![esc]);
+        assert!(app.dialog.is_none() && app.waiting_dialogs.len() == 1);
+        frame(&ctx, &mut app, vec![]);
+        match &app.dialog {
+            Some(Dialog::Conflict { clashes, .. }) => assert_eq!(clashes, &vec!["x.txt".to_string()]),
+            _ => panic!("expected the conflict dialog"),
+        }
+        assert_eq!(std::fs::read_to_string(t.join("to/x.txt")).unwrap(), "old");
+        app.dialog = None;
+        // a destination folder that can't be read: the job stops and the message says why
+        app.transfer_items(Kind::Copy, local_conn(), s(t.join("from")), true, x(), to("missing"), None);
+        assert!(wait(&ctx, &mut app, |a| matches!(&a.dialog, Some(Dialog::Message(m)) if m.contains("couldn't be read"))), "no error shown");
+        assert!(!t.join("missing").exists());
+        app.dialog = None;
+        let _ = std::fs::remove_dir_all(&t);
     }
 }

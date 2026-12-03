@@ -14,6 +14,8 @@ pub struct WebDavVfs {
     auth: Option<String>,
     start: String,
     label: String,
+    /// The account signed in as (empty for none).
+    user: String,
     secure: bool,
 }
 
@@ -55,6 +57,7 @@ impl WebDavVfs {
             auth,
             start,
             label: if user.is_empty() { host_part.to_string() } else { format!("{user}@{host_part}") },
+            user: user.to_string(),
             secure,
         };
         // a first listing proves the address and sign-in work
@@ -98,6 +101,10 @@ impl WebDavVfs {
 impl Vfs for WebDavVfs {
     fn label(&self) -> String {
         self.label.clone()
+    }
+    fn place(&self) -> Option<String> {
+        // `base` holds the scheme, host and port
+        Some(format!("{}@{}", self.user, self.base.to_ascii_lowercase()))
     }
     fn kind(&self) -> &'static str {
         if self.secure { "WebDAV HTTPS" } else { "WebDAV" }

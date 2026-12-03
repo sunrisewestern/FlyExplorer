@@ -16,11 +16,28 @@ struct Params {
     user: String,
     pass: String,
     key_path: String,
+    /// Key files to try after the SSH agent (from ~/.ssh/config, then ssh's defaults).
+    identities: Vec<String>,
+    /// A command whose stdin/stdout reach the server (ProxyJump / ProxyCommand).
+    proxy: Option<String>,
+}
+
+/// Where and how to reach an SFTP server.
+#[derive(Clone, Default)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: String,
+    pub key_path: String,
+    pub identities: Vec<String>,
+    pub proxy: Option<String>,
 }
 
 pub struct SftpVfs {
     session: Session,
     sftp: Sftp,
+    proxy_child: Option<std::process::Child>,
     params: Params,
     codec: NameCodec,
     label: String,
@@ -66,18 +83,44 @@ fn check_host_key(session: &Session, host: &str, port: u16) -> Res<()> {
     }
 }
 
-fn open(p: &Params) -> Res<(Session, Sftp, String)> {
+fn open(p: &Params) -> Res<(Session, Sftp, String, Option<std::process::Child>)> {
     let host = p.host.as_str();
-    let addr = (host, p.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("Can't find {host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("Can't find {host}"))?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| e.to_string())?;
     let mut session = Session::new().map_err(e2s)?;
-    session.set_tcp_stream(tcp);
+    let mut child = None;
+    if let Some(cmd) = &p.proxy {
+        // the proxy command talks to the server; libssh2 talks to the proxy through a socket pair
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+        let (ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+        let theirs2 = theirs.try_clone().map_err(|e| e.to_string())?;
+        let c = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::from(OwnedFd::from(theirs2)))
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("The proxy for {host} couldn't start: {e}"))?;
+        child = Some(c);
+        session.set_tcp_stream(ours);
+    } else {
+        let addr = (host, p.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("Can't find {host}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("Can't find {host}"))?;
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| e.to_string())?;
+        session.set_tcp_stream(tcp);
+    }
     session.set_timeout(30_000);
-    session.handshake().map_err(e2s)?;
+    if let Err(e) = session.handshake() {
+        if let Some(mut c) = child {
+            let _ = c.kill();
+        }
+        let hint = if p.proxy.is_some() { " (through the ProxyJump/ProxyCommand from ~/.ssh/config)" } else { "" };
+        return Err(format!("{}{hint}", e2s(e)));
+    }
     check_host_key(&session, host, p.port)?;
 
     let user = if p.user.trim().is_empty() { std::env::var("USER").unwrap_or_default() } else { p.user.clone() };
@@ -87,7 +130,22 @@ fn open(p: &Params) -> Res<(Session, Sftp, String)> {
         let pass_opt = if p.pass.is_empty() { None } else { Some(p.pass.as_str()) };
         session.userauth_pubkey_file(&user, None, Path::new(&key), pass_opt).map_err(e2s)?;
     } else if p.pass.is_empty() {
-        session.userauth_agent(&user).map_err(e2s)?;
+        // the SSH agent first, then the key files ssh would use
+        let mut last = session.userauth_agent(&user).err().map(e2s);
+        if !session.authenticated() {
+            for k in &p.identities {
+                if !Path::new(k).exists() {
+                    continue;
+                }
+                match session.userauth_pubkey_file(&user, None, Path::new(k), None) {
+                    Ok(()) => break,
+                    Err(e) => last = Some(e2s(e)),
+                }
+            }
+        }
+        if !session.authenticated() {
+            return Err(last.unwrap_or_else(|| "The server refused the login".into()));
+        }
     } else {
         session.userauth_password(&user, &p.pass).map_err(e2s)?;
     }
@@ -95,22 +153,26 @@ fn open(p: &Params) -> Res<(Session, Sftp, String)> {
         return Err("The server refused the login".into());
     }
     let sftp = session.sftp().map_err(e2s)?;
-    Ok((session, sftp, user))
+    Ok((session, sftp, user, child))
 }
 
 impl SftpVfs {
-    pub fn connect(host: &str, port: u16, user: &str, pass: &str, key_path: &str, encoding: &str) -> Res<Self> {
+    pub fn connect(t: &Target, encoding: &str) -> Res<Self> {
         let params = Params {
-            host: host.to_string(),
-            port,
-            user: user.to_string(),
-            pass: pass.to_string(),
-            key_path: key_path.to_string(),
+            host: t.host.clone(),
+            port: t.port,
+            user: t.user.clone(),
+            pass: t.pass.clone(),
+            key_path: t.key_path.clone(),
+            identities: t.identities.clone(),
+            proxy: t.proxy.clone(),
         };
-        let (session, sftp, user) = open(&params)?;
+        let host = t.host.as_str();
+        let (session, sftp, user, proxy_child) = open(&params)?;
         Ok(SftpVfs {
             session,
             sftp,
+            proxy_child,
             label: format!("{user}@{host}"),
             params,
             codec: NameCodec::new(encoding),
@@ -143,6 +205,16 @@ impl Vfs for SftpVfs {
     }
     fn kind(&self) -> &'static str {
         "SFTP"
+    }
+    fn place(&self) -> Option<String> {
+        // the label carries the user the server accepted (ssh's default when none was given)
+        let user = self.label.rsplit_once('@').map(|(u, _)| u).unwrap_or(&self.params.user);
+        let id = crate::vfs::place_id(user, &self.params.host, self.params.port);
+        // the same address behind another jump host may be another machine
+        Some(match &self.params.proxy {
+            Some(p) => format!("{id} via {p}"),
+            None => id,
+        })
     }
     fn home(&mut self) -> Res<String> {
         let p = self.sftp.realpath(Path::new(".")).map_err(e2s)?;
@@ -216,15 +288,32 @@ impl Vfs for SftpVfs {
     }
     fn disconnect(&mut self) {
         let _ = self.session.disconnect(None, "bye", None);
+        if let Some(mut c) = self.proxy_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
     fn reconnect(&mut self) -> Res<()> {
         if self.sftp.realpath(Path::new(".")).is_ok() {
             return Ok(());
         }
-        let (session, sftp, _) = open(&self.params)?;
+        let (session, sftp, _, child) = open(&self.params)?;
+        if let Some(mut old) = std::mem::replace(&mut self.proxy_child, child) {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
         self.session = session;
         self.sftp = sftp;
         Ok(())
+    }
+    fn exec(&mut self, command: &str) -> Res<(i32, String)> {
+        use std::io::Read;
+        let mut ch = self.session.channel_session().map_err(e2s)?;
+        ch.exec(command).map_err(e2s)?;
+        let mut out = String::new();
+        let _ = ch.read_to_string(&mut out);
+        let _ = ch.wait_close();
+        Ok((ch.exit_status().unwrap_or(-1), out))
     }
     fn info(&mut self, path: &str) -> Res<Info> {
         let p = self.p(path)?;

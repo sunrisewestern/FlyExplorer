@@ -7,7 +7,9 @@ use egui::{Key, Modifiers};
 pub enum Action {
     // tabs
     NewTab,
+    ReopenTab,
     CloseTab,
+    CloseAllTabs,
     PinTab,
     NextTab,
     PrevTab,
@@ -15,8 +17,10 @@ pub enum Action {
     NewFolder,
     NewFile,
     Open,
+    OpenInNewTab,
     QuickLook,
     GetInfo,
+    Permissions,
     Duplicate,
     MakeAlias,
     MakeSymlink,
@@ -30,6 +34,9 @@ pub enum Action {
     // edit
     Undo,
     Redo,
+    Cut,
+    Copy,
+    Paste,
     SelectAll,
     InvertSelection,
     QuickSelect,
@@ -47,6 +54,11 @@ pub enum Action {
     AutoSizes,
     SyncBrowsing,
     Refresh,
+    SideBySide,
+    TopBottom,
+    SinglePane,
+    ToggleSidebar,
+    CustomizeToolbar,
     // go
     Back,
     Forward,
@@ -60,6 +72,7 @@ pub enum Action {
     SwitchPane,
     OpenInTerminal,
     RevealInFinder,
+    AddToFavorites,
     // app
     SaveWorkspace,
     Settings,
@@ -75,17 +88,21 @@ const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers { alt: false, ctrl: false, shift: true, mac_cmd: false, command: false };
 
 impl Action {
-    pub const ALL: [Action; 52] = [
+    pub const ALL: [Action; 65] = [
         Action::NewTab,
+        Action::ReopenTab,
         Action::CloseTab,
+        Action::CloseAllTabs,
         Action::PinTab,
         Action::NextTab,
         Action::PrevTab,
         Action::NewFolder,
         Action::NewFile,
         Action::Open,
+        Action::OpenInNewTab,
         Action::QuickLook,
         Action::GetInfo,
+        Action::Permissions,
         Action::Duplicate,
         Action::MakeAlias,
         Action::MakeSymlink,
@@ -98,6 +115,9 @@ impl Action {
         Action::Disconnect,
         Action::Undo,
         Action::Redo,
+        Action::Cut,
+        Action::Copy,
+        Action::Paste,
         Action::SelectAll,
         Action::InvertSelection,
         Action::QuickSelect,
@@ -114,6 +134,11 @@ impl Action {
         Action::AutoSizes,
         Action::SyncBrowsing,
         Action::Refresh,
+        Action::SideBySide,
+        Action::TopBottom,
+        Action::SinglePane,
+        Action::ToggleSidebar,
+        Action::CustomizeToolbar,
         Action::Back,
         Action::Forward,
         Action::Up,
@@ -126,6 +151,7 @@ impl Action {
         Action::SwitchPane,
         Action::OpenInTerminal,
         Action::RevealInFinder,
+        Action::AddToFavorites,
         Action::SaveWorkspace,
         Action::Settings,
     ];
@@ -134,15 +160,19 @@ impl Action {
         use Action::*;
         match self {
             NewTab => "New Tab",
+            ReopenTab => "Reopen Closed Tab",
             CloseTab => "Close Tab",
+            CloseAllTabs => "Close All Tabs in Pane",
             PinTab => "Pin Tab",
             NextTab => "Next Tab",
             PrevTab => "Previous Tab",
             NewFolder => "New Folder…",
             NewFile => "New File…",
             Open => "Open",
+            OpenInNewTab => "Open in New Tab",
             QuickLook => "Quick Look",
             GetInfo => "Get Info",
+            Permissions => "Permissions…",
             Duplicate => "Duplicate",
             MakeAlias => "Make Alias",
             MakeSymlink => "Make Symbolic Link",
@@ -155,6 +185,9 @@ impl Action {
             Disconnect => "Disconnect",
             Undo => "Undo",
             Redo => "Redo",
+            Cut => "Cut",
+            Copy => "Copy",
+            Paste => "Paste",
             SelectAll => "Select All",
             InvertSelection => "Invert Selection",
             QuickSelect => "Quick Select…",
@@ -169,8 +202,13 @@ impl Action {
             ShowHidden => "Show Hidden Files",
             CalcSize => "Calculate Folder Size",
             AutoSizes => "Always Calculate Folder Sizes",
-            SyncBrowsing => "Sync Browsing",
+            SyncBrowsing => "Mirror Browsing",
             Refresh => "Refresh",
+            SideBySide => "Panes Side by Side",
+            TopBottom => "Panes Top and Bottom",
+            SinglePane => "Single Pane",
+            ToggleSidebar => "Show Sidebar",
+            CustomizeToolbar => "Customize Toolbar…",
             Back => "Back",
             Forward => "Forward",
             Up => "Enclosing Folder",
@@ -183,6 +221,7 @@ impl Action {
             SwitchPane => "Switch Pane",
             OpenInTerminal => "Open in Terminal",
             RevealInFinder => "Reveal in Finder",
+            AddToFavorites => "Add to Favorites",
             SaveWorkspace => "Save Workspace…",
             Settings => "Settings…",
         }
@@ -193,7 +232,9 @@ impl Action {
         use Action::*;
         match self {
             NewTab => &[(CMD, Key::T)],
+            ReopenTab => &[(CMD_SHIFT, Key::T)],
             CloseTab => &[(CMD, Key::W)],
+            CloseAllTabs => &[(CMD_SHIFT, Key::W)],
             NextTab => &[(CTRL, Key::Tab), (CMD_SHIFT, Key::CloseBracket)],
             PrevTab => &[(CTRL_SHIFT, Key::Tab), (CMD_SHIFT, Key::OpenBracket)],
             NewFolder => &[(CMD_SHIFT, Key::N), (NONE, Key::F7)],
@@ -201,6 +242,7 @@ impl Action {
             Open => &[(CMD, Key::O), (NONE, Key::Enter), (CMD, Key::ArrowDown)],
             QuickLook => &[(NONE, Key::Space), (CMD, Key::Y)],
             GetInfo => &[(CMD, Key::I)],
+            Permissions => &[(CMD_ALT, Key::I)],
             Duplicate => &[(CMD, Key::D)],
             MakeAlias => &[(CMD_CTRL, Key::A)],
             Rename => &[(NONE, Key::F2)],
@@ -212,6 +254,9 @@ impl Action {
             Disconnect => &[(CMD, Key::E)],
             Undo => &[(CMD, Key::Z)],
             Redo => &[(CMD_SHIFT, Key::Z)],
+            Cut => &[(CMD, Key::X)],
+            Copy => &[(CMD, Key::C)],
+            Paste => &[(CMD, Key::V)],
             SelectAll => &[(CMD, Key::A)],
             InvertSelection => &[(CMD_SHIFT, Key::I)],
             QuickSelect => &[(CMD_ALT, Key::A)],
@@ -227,6 +272,8 @@ impl Action {
             CalcSize => &[(CMD_ALT, Key::L)],
             SyncBrowsing => &[(CMD_SHIFT, Key::B)],
             Refresh => &[(CMD, Key::R)],
+            SinglePane => &[(CMD_ALT, Key::U)],
+            ToggleSidebar => &[(CMD_CTRL, Key::S)],
             Back => &[(CMD, Key::OpenBracket)],
             Forward => &[(CMD, Key::CloseBracket)],
             Up => &[(CMD, Key::ArrowUp), (NONE, Key::Backspace)],
@@ -239,15 +286,100 @@ impl Action {
             SwitchPane => &[(NONE, Key::Tab)],
             OpenInTerminal => &[(CMD_ALT, Key::T)],
             RevealInFinder => &[(CMD_ALT, Key::R)],
+            AddToFavorites => &[(CMD_CTRL, Key::T)],
             SaveWorkspace => &[(CMD_ALT, Key::W)],
             Settings => &[(CMD, Key::Comma)],
-            PinTab | MakeSymlink | AutoSizes => &[],
+            PinTab | MakeSymlink | AutoSizes | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar => &[],
         }
     }
 
-    pub fn shortcut(self) -> String {
-        self.keys().first().map(|(m, k)| shortcut_text(*m, *k)).unwrap_or_default()
+    /// The name used for it in the settings file.
+    pub fn name(self) -> String {
+        format!("{self:?}")
     }
+
+    pub fn from_name(n: &str) -> Option<Action> {
+        Action::ALL.into_iter().find(|a| a.name() == n)
+    }
+}
+
+pub type Chord = (Modifiers, Key);
+
+/// The shortcuts in use: the defaults, with the ones the person changed in Settings.
+#[derive(Clone, Default)]
+pub struct Keymap {
+    map: std::collections::HashMap<Action, Vec<Chord>>,
+}
+
+impl Keymap {
+    pub fn new(overrides: &std::collections::BTreeMap<String, Vec<String>>) -> Self {
+        let mut map = std::collections::HashMap::new();
+        for a in Action::ALL {
+            let keys = match overrides.get(&a.name()) {
+                Some(list) => list.iter().filter_map(|t| parse_chord(t)).collect(),
+                None => a.keys().to_vec(),
+            };
+            map.insert(a, keys);
+        }
+        Keymap { map }
+    }
+
+    pub fn keys(&self, a: Action) -> &[Chord] {
+        self.map.get(&a).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// The first shortcut, as menus show it.
+    pub fn shortcut(&self, a: Action) -> String {
+        self.keys(a).first().map(|(m, k)| shortcut_text(*m, *k)).unwrap_or_default()
+    }
+
+    /// The action whose shortcut was pressed this frame, if any.
+    pub fn from_keys(&self, i: &egui::InputState) -> Option<Action> {
+        Action::ALL.into_iter().find(|a| self.keys(*a).iter().any(|(m, k)| pressed_exact(i, *m, *k)))
+    }
+
+    /// Another action that already uses this chord.
+    pub fn user_of(&self, chord: Chord, except: Action) -> Option<Action> {
+        let t = shortcut_text(chord.0, chord.1);
+        Action::ALL.into_iter().find(|a| *a != except && self.keys(*a).iter().any(|(m, k)| shortcut_text(*m, *k) == t))
+    }
+}
+
+/// "cmd+shift+T" for the settings file.
+pub fn chord_to_string(m: Modifiers, k: Key) -> String {
+    let mut parts = Vec::new();
+    if m.ctrl {
+        parts.push("ctrl");
+    }
+    if m.alt {
+        parts.push("alt");
+    }
+    if m.shift {
+        parts.push("shift");
+    }
+    if m.command {
+        parts.push("cmd");
+    }
+    parts.push(k.name());
+    parts.join("+")
+}
+
+pub fn parse_chord(t: &str) -> Option<Chord> {
+    let mut m = Modifiers::NONE;
+    let mut key = None;
+    for part in t.split('+') {
+        match part.trim().to_lowercase().as_str() {
+            "ctrl" | "control" => m.ctrl = true,
+            "alt" | "option" | "opt" => m.alt = true,
+            "shift" => m.shift = true,
+            "cmd" | "command" => {
+                m.command = true;
+                m.mac_cmd = true;
+            }
+            _ => key = Key::from_name(part.trim()),
+        }
+    }
+    key.map(|k| (m, k))
 }
 
 pub fn shortcut_text(m: Modifiers, k: Key) -> String {
@@ -276,6 +408,9 @@ pub fn shortcut_text(m: Modifiers, k: Key) -> String {
         Key::CloseBracket => "]".into(),
         Key::Period => ".".into(),
         Key::Comma => ",".into(),
+        Key::ArrowLeft => "←".into(),
+        Key::ArrowRight => "→".into(),
+        Key::Escape => "⎋".into(),
         k => k.symbol_or_name().to_string(),
     };
     s + &key
@@ -289,11 +424,6 @@ pub fn pressed_exact(i: &egui::InputState, m: Modifiers, key: Key) -> bool {
         }
         _ => false,
     })
-}
-
-/// The action whose shortcut was pressed this frame, if any.
-pub fn from_keys(i: &egui::InputState) -> Option<Action> {
-    Action::ALL.into_iter().find(|a| a.keys().iter().any(|(m, k)| pressed_exact(i, *m, *k)))
 }
 
 /// Subsequence match ("gtf" matches "Go to Folder"), better scores first.
@@ -331,7 +461,19 @@ mod tests {
                 assert!(seen.insert(shortcut_text(*m, *k)), "{a:?} reuses {}", shortcut_text(*m, *k));
             }
         }
-        assert_eq!(Action::Redo.shortcut(), "⇧⌘Z");
+        let km = Keymap::new(&Default::default());
+        assert_eq!(km.shortcut(Action::Redo), "⇧⌘Z");
+        for a in Action::ALL {
+            for (m, k) in a.keys() {
+                assert_eq!(parse_chord(&chord_to_string(*m, *k)).map(|c| shortcut_text(c.0, c.1)), Some(shortcut_text(*m, *k)));
+            }
+        }
+        let mut o = std::collections::BTreeMap::new();
+        o.insert("NewTab".to_string(), vec!["ctrl+alt+N".to_string()]);
+        o.insert("Refresh".to_string(), vec![]);
+        let km = Keymap::new(&o);
+        assert_eq!(km.shortcut(Action::NewTab), "⌃⌥N");
+        assert!(km.keys(Action::Refresh).is_empty());
     }
 
     #[test]

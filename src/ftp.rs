@@ -124,6 +124,10 @@ impl Vfs for FtpVfs {
     fn label(&self) -> String {
         self.label.clone()
     }
+    fn place(&self) -> Option<String> {
+        let (u, _) = login_pair(&self.params.user, &self.params.pass);
+        Some(crate::vfs::place_id(u, &self.params.host, self.params.port))
+    }
     fn kind(&self) -> &'static str {
         if self.params.tls { "FTPS" } else { "FTP" }
     }
