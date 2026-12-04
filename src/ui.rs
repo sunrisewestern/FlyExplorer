@@ -3342,49 +3342,86 @@ impl App {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("test-tabs"), (self.tab_slots.clone(), self.tab_bars.clone())));
         self.tab_slots.clear();
         self.tab_bars.clear();
+        if self.drag.is_none() {
+            self.drag_prep = None;
+        }
         if let Some(d) = &self.drag {
             if released {
+                self.drag_prep = None;
                 let target = self.drop_hover.clone();
                 let mods = ctx.input(|i| i.modifiers);
                 self.finish_drag(target, mods);
             } else if let Some(pt) = pointer {
+                // Leaving the window hands the drag to macOS, so it can be dropped on other
+                // apps. Those want real files: remote items are downloaded first (see dragout).
+                let outside = !ctx.content_rect().shrink(4.0).contains(pt);
+                let mut fetching: Option<String> = None;
+                let mut failed: Option<String> = None;
                 #[cfg(target_os = "macos")]
-                let started_ext = if !ctx.content_rect().shrink(4.0).contains(pt) {
-                    let ext_items: Vec<crate::mac::ExternalDragItem> = d
-                        .items
-                        .iter()
-                        .map(|it| {
-                            let local_p = if d.local {
-                                Some(PathBuf::from(&it.path))
-                            } else {
-                                crate::jobs::lock(&d.conn).local_path(&it.path)
-                            };
-                            match local_p {
-                                Some(path) => crate::mac::ExternalDragItem::Local { path, is_dir: it.is_dir },
-                                None => crate::mac::ExternalDragItem::Remote {
-                                    conn: d.conn.clone(),
-                                    path: it.path.clone(),
-                                    name: it.name.clone(),
-                                    is_dir: it.is_dir,
-                                },
+                let started_ext = {
+                    use crate::dragout::{eager, Prep, State};
+                    let mut files: Option<Vec<(PathBuf, bool)>> = None;
+                    if d.local {
+                        if outside {
+                            files = Some(d.items.iter().map(|it| (PathBuf::from(&it.path), it.is_dir)).collect());
+                        }
+                    } else {
+                        let have = self.drag_prep.as_ref().is_some_and(|p| p.is_for(&d.items));
+                        if !have && (outside || eager(&d.items)) {
+                            self.drag_prep = Some(Prep::start(d.conn.clone(), &d.items, ctx.clone()));
+                        }
+                        if outside {
+                            match self.drag_prep.as_ref().map(|p| p.state()) {
+                                Some(State::Ready(v)) => files = Some(v),
+                                Some(State::Failed(e)) => failed = Some(e),
+                                Some(State::Working { done, total }) => {
+                                    let name = if d.items.len() == 1 { format!("\u{201c}{}\u{201d}", d.items[0].name) } else { format!("{} items", d.items.len()) };
+                                    let amount = match total {
+                                        Some(t) if t > 0 => format!("{}%", (done.saturating_mul(100) / t).min(100)),
+                                        _ => human_size(done),
+                                    };
+                                    fetching = Some(format!("Downloading {name}\u{2026} {amount}"));
+                                }
+                                None => {}
                             }
-                        })
-                        .collect();
-                    let ns_view = self.ns_view.map(|p| p as *mut std::ffi::c_void).or_else(crate::mac::window_ns_view_for_key);
-                    ns_view.map(|v| crate::mac::start_external_drag(v, ext_items)).unwrap_or(false)
-                } else {
-                    false
+                        }
+                    }
+                    match files {
+                        Some(files) => {
+                            let ns_view = self.ns_view.map(|p| p as *mut std::ffi::c_void).or_else(crate::mac::window_ns_view_for_key);
+                            ns_view.map(|v| crate::mac::start_external_drag(v, files)).unwrap_or(false)
+                        }
+                        None => false,
+                    }
                 };
                 #[cfg(not(target_os = "macos"))]
-                let started_ext = false;
-                if started_ext {
+                let started_ext = { let _ = outside; false };
+                if let Some(e) = failed {
                     self.drag = None;
+                    self.drag_prep = None;
+                    self.dialog = Some(Dialog::Message(format!("Couldn\u{2019}t download for dragging out: {e}")));
+                } else if started_ext {
+                    self.drag = None;
+                    self.drag_prep = None;
                 } else {
                     let pal = crate::theme::palette();
                     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drag-ghost")));
-                    let text = if d.items.len() == 1 { d.items[0].name.clone() } else { format!("{} items", d.items.len()) };
+                    let text = match &fetching {
+                        Some(t) => t.clone(),
+                        None if d.items.len() == 1 => d.items[0].name.clone(),
+                        None => format!("{} items", d.items.len()),
+                    };
                     let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), pal.accent_text);
-                    let r = Rect::from_min_size(pt + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(38.0, 10.0));
+                    let mut r = Rect::from_min_size(pt + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(38.0, 10.0));
+                    if fetching.is_some() {
+                        // the pointer is outside the window: keep the progress where it can be seen
+                        let area = ctx.content_rect().shrink(8.0);
+                        let min = Pos2::new(
+                            r.min.x.clamp(area.left(), (area.right() - r.width()).max(area.left())),
+                            r.min.y.clamp(area.top(), (area.bottom() - r.height()).max(area.top())),
+                        );
+                        r = Rect::from_min_size(min, r.size());
+                    }
                     painter.rect_filled(r, CornerRadius::same(8), pal.accent.gamma_multiply(0.92));
                     if d.items[0].is_dir {
                         paint_folder(&painter, Pos2::new(r.left() + 15.0, r.center().y), true);
@@ -3392,7 +3429,7 @@ impl App {
                         paint_entry_file_icon(&painter, self.file_icons.as_ref(), Pos2::new(r.left() + 15.0, r.center().y), 16.0, &d.items[0].name);
                     }
                     painter.galley(Pos2::new(r.left() + 30.0, r.top() + 5.0), galley, pal.accent_text);
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ctx.set_cursor_icon(if fetching.is_some() { egui::CursorIcon::Progress } else { egui::CursorIcon::Grabbing });
                     ctx.request_repaint();
                 }
             }
