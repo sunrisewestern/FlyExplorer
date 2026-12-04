@@ -192,6 +192,12 @@ pub struct Settings {
     pub default_group_by: GroupBy,
     /// Color theme.
     pub theme: crate::theme::ThemeId,
+    /// Show pictures, videos and PDFs as thumbnails in Icon view.
+    pub thumbnails: bool,
+    /// Also for files on FTP, SFTP and WebDAV servers (each file is downloaded once).
+    pub remote_thumbnails: bool,
+    /// Largest server file downloaded for a thumbnail, in MB.
+    pub remote_thumb_max_mb: u32,
 }
 
 pub fn default_toolbar() -> Vec<String> {
@@ -247,6 +253,9 @@ impl Default for Settings {
             folders_first: true,
             default_group_by: GroupBy::None,
             theme: crate::theme::ThemeId::FinderLight,
+            thumbnails: true,
+            remote_thumbnails: true,
+            remote_thumb_max_mb: 20,
         }
     }
 }

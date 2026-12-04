@@ -1511,6 +1511,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
                     ui.checkbox(&mut app.settings.reopen_last_tabs, "Reopen tabs from last session on launch");
+                    ui.checkbox(&mut app.settings.thumbnails, "Show previews of pictures, videos and PDFs in Icon view");
+                    ui.add_enabled_ui(app.settings.thumbnails, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut app.settings.remote_thumbnails, "Also on servers, for files up to");
+                            ui.add_enabled(app.settings.remote_thumbnails, egui::DragValue::new(&mut app.settings.remote_thumb_max_mb).range(1..=2000).suffix(" MB"));
+                        });
+                    });
+                    note(ui, "Previews of files on FTP, SFTP and WebDAV servers download each file once, over a connection of its own.");
                     ui.separator();
                     ui.label(egui::RichText::new("Terminal").strong());
                     egui::Grid::new("settings-term").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
