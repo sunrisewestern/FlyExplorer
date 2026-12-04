@@ -1237,3 +1237,166 @@ pub fn apply_appearance_all(dark: bool) {
         apply_appearance(cv, dark);
     }
 }
+
+// ------------------------------------------------------------------ Quick Look thumbnails
+
+#[link(name = "QuickLookThumbnailing", kind = "framework")]
+unsafe extern "C" {}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceSRGB: CFStringRef;
+    fn CGImageGetWidth(img: *mut c_void) -> usize;
+    fn CGImageGetHeight(img: *mut c_void) -> usize;
+    fn CGColorSpaceCreateWithName(name: CFStringRef) -> *mut c_void;
+    fn CGColorSpaceRelease(cs: *mut c_void);
+    fn CGBitmapContextCreate(data: *mut c_void, w: usize, h: usize, bits: usize, row_bytes: usize, cs: *mut c_void, info: u32) -> *mut c_void;
+    fn CGContextDrawImage(c: *mut c_void, rect: CGRect, img: *mut c_void);
+    fn CGContextRelease(c: *mut c_void);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// A thumbnail's pixels: RGBA, not premultiplied, top row first.
+pub struct Thumb {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Copies a CGImage's pixels out as sRGB RGBA, scaled down to at most `max_px` on its long side.
+unsafe fn cg_image_pixels(img: *mut c_void, max_px: f64) -> Option<Thumb> {
+    if img.is_null() {
+        return None;
+    }
+    let (iw, ih) = unsafe { (CGImageGetWidth(img), CGImageGetHeight(img)) };
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    let scale = (max_px / iw.max(ih) as f64).min(1.0);
+    let w = ((iw as f64 * scale).round() as usize).max(1);
+    let h = ((ih as f64 * scale).round() as usize).max(1);
+    let mut rgba = vec![0u8; w * h * 4];
+    unsafe {
+        let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if cs.is_null() {
+            return None;
+        }
+        // premultiplied alpha last, bytes in R G B A order
+        const PREMULTIPLIED_LAST: u32 = 1;
+        const BYTE_ORDER_32_BIG: u32 = 4 << 12;
+        let ctx = CGBitmapContextCreate(rgba.as_mut_ptr() as *mut c_void, w, h, 8, w * 4, cs, PREMULTIPLIED_LAST | BYTE_ORDER_32_BIG);
+        CGColorSpaceRelease(cs);
+        if ctx.is_null() {
+            return None;
+        }
+        CGContextDrawImage(ctx, CGRect { x: 0.0, y: 0.0, width: w as f64, height: h as f64 }, img);
+        CGContextRelease(ctx);
+    }
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Some(Thumb { width: w, height: h, rgba })
+}
+
+/// Asks Quick Look for a thumbnail of a file on this Mac, at most `max_px` pixels on its long
+/// side, the way Finder makes them. Ok(None) when Quick Look has no thumbnail for the file
+/// (only a generic icon); Err when it gave no answer within `timeout` (worth trying later).
+/// Blocks; call it off the main thread.
+pub fn thumbnail(path: &Path, max_px: f64, timeout: std::time::Duration) -> Result<Option<Thumb>, String> {
+    let url = CFURL::from_path(path, false).ok_or("bad path")?;
+    // SyncSender: the block may be called on any thread
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<Thumb>, String>>(1);
+    let send0: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    let handler = block2::RcBlock::new(move |rep: Id, err: Id| {
+        let t = unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let t = if !rep.is_null() {
+                // the CGImage belongs to the representation, which lives through this call
+                let img = send0(rep, sel("CGImage"));
+                cg_image_pixels(img, max_px).map(Some).ok_or_else(|| "could not read the thumbnail".to_string())
+            } else if err.is_null() {
+                Ok(None)
+            } else {
+                let code: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
+                // QLThumbnailErrorGenerationFailed: Quick Look can't make one for this file.
+                // Anything else (cancelled, iCloud, read errors) may pass.
+                const GENERATION_FAILED: isize = 0;
+                if code(err, sel("code")) == GENERATION_FAILED { Ok(None) } else { Err("Quick Look failed".to_string()) }
+            };
+            objc_autoreleasePoolPop(pool);
+            t
+        };
+        let _ = tx.try_send(t);
+    });
+    let send1: unsafe extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    let (generator, req) = unsafe {
+        let req_class = class("QLThumbnailGenerationRequest");
+        let gen_class = class("QLThumbnailGenerator");
+        if req_class.is_null() || gen_class.is_null() {
+            return Err("Quick Look thumbnails are not available".into());
+        }
+        let pool = objc_autoreleasePoolPush();
+        let generator = send0(gen_class, sel("sharedGenerator"));
+        // QLThumbnailGenerationRequestRepresentationTypeThumbnail: a real preview, never a
+        // generic icon (the caller draws its own icon then)
+        const THUMBNAIL: u64 = 1 << 2;
+        let init: unsafe extern "C" fn(Id, Sel, Id, CGSize, f64, u64) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let req = init(
+            send0(req_class, sel("alloc")),
+            sel("initWithFileAtURL:size:scale:representationTypes:"),
+            url.as_concrete_TypeRef() as Id,
+            CGSize { width: max_px, height: max_px },
+            1.0,
+            THUMBNAIL,
+        );
+        if generator.is_null() || req.is_null() {
+            if !req.is_null() {
+                let release: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
+                release(req, sel("release"));
+            }
+            objc_autoreleasePoolPop(pool);
+            return Err("Quick Look could not start".into());
+        }
+        // sharedGenerator is a singleton; keep it past the pool anyway
+        let _ = send0(generator, sel("retain"));
+        let block: &block2::Block<dyn Fn(Id, Id)> = &handler;
+        // the generator copies the block and keeps it until it calls it
+        let generate: unsafe extern "C" fn(Id, Sel, Id, *const c_void) = std::mem::transmute(objc_msgSend as *const ());
+        generate(generator, sel("generateBestRepresentationForRequest:completionHandler:"), req, block as *const _ as *const c_void);
+        objc_autoreleasePoolPop(pool);
+        (generator, req)
+    };
+    let answer = rx.recv_timeout(timeout);
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        if answer.is_err() {
+            send1(generator, sel("cancelRequest:"), req);
+        }
+        let release: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
+        release(req, sel("release"));
+        release(generator, sel("release"));
+        objc_autoreleasePoolPop(pool);
+    }
+    drop(handler);
+    answer.map_err(|_| "Quick Look took too long".to_string())?
+}

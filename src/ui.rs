@@ -1808,6 +1808,94 @@ fn build_groups(pane: &crate::app::Pane, shown: &[usize], folders_first: bool) -
         .collect()
 }
 
+/// Draws a thumbnail fitted into a `box_size` square around `center`, with a thin frame.
+fn paint_thumbnail(painter: &egui::Painter, tex: &egui::TextureHandle, center: Pos2, box_size: f32) {
+    let [w, h] = tex.resolution();
+    let scale = box_size / (w.max(h).max(1) as f32);
+    let r = Rect::from_center_size(center, Vec2::new(w as f32 * scale, h as f32 * scale));
+    painter.rect_filled(r.translate(Vec2::new(0.0, 1.0)).expand(0.5), CornerRadius::same(2), Color32::from_black_alpha(28));
+    painter.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, Color32::from_black_alpha(36)), StrokeKind::Inside);
+}
+
+/// Where the files of a pane come from, for thumbnails.
+pub(crate) enum ThumbPlace<'a> {
+    /// Files on this Mac, or on a mounted share whose folder is at this path on this Mac.
+    Local(Option<PathBuf>),
+    Server { pane: &'a crate::app::Pane, key: String, max_size: u64 },
+}
+
+impl ThumbPlace<'_> {
+    /// The thumbnail of a file in pane `p`, when ready; asks for it otherwise.
+    fn thumbnail(&self, ctx: &egui::Context, p: &crate::app::Pane, e: &Entry) -> Option<egui::TextureHandle> {
+        if !crate::thumbs::wants(&e.name) {
+            return None;
+        }
+        match self {
+            ThumbPlace::Local(dir) => {
+                let path = match dir {
+                    Some(d) => d.join(&e.name),
+                    None => PathBuf::from(vfs::join(&p.path, &e.name)),
+                };
+                let key = crate::thumbs::key("local", &path.to_string_lossy(), e.size, e.modified);
+                crate::thumbs::get(ctx, &key, || Some(crate::thumbs::Source::Local(path)))
+            }
+            ThumbPlace::Server { pane, key: server_key, max_size } => {
+                // a link's listed size is the link's, not the file's
+                if e.link || e.size.is_none_or(|s| s > *max_size) {
+                    return None;
+                }
+                let path = vfs::join(&p.path, &e.name);
+                let key = crate::thumbs::key(server_key, &path, e.size, e.modified);
+                crate::thumbs::get(ctx, &key, || {
+                    let mut server = pane.server.clone()?;
+                    server.password = pane.secret.clone();
+                    Some(crate::thumbs::Source::Remote { server: Box::new(server), server_key: server_key.clone(), path, max_size: *max_size })
+                })
+            }
+        }
+    }
+}
+
+impl App {
+    /// How pane `idx` gets thumbnails, or None when it shows none (now).
+    pub(crate) fn thumb_place(&self, idx: usize, ctx: &egui::Context) -> Option<ThumbPlace<'_>> {
+        if !self.settings.thumbnails {
+            return None;
+        }
+        let p = &self.panes[idx];
+        match p.protocol {
+            None => Some(ThumbPlace::Local(None)),
+            Some(crate::favorites::Protocol::Smb) => {
+                // where the share's folder is mounted, worked out once per folder; never wait
+                // on a connection a transfer is using (the next frame asks again)
+                // (a miss is asked again after a while: the share may come back)
+                let id = egui::Id::unique(("thumb-mount", p.uid, p.path.as_str()));
+                let now = ctx.input(|i| i.time);
+                let dir = match ctx.data(|d| d.get_temp::<(Option<PathBuf>, f64)>(id)) {
+                    Some((Some(dir), _)) => Some(dir),
+                    Some((None, at)) if now - at < 10.0 => None,
+                    _ => {
+                        let dir = p.conn.try_lock().ok()?.local_path(&p.path);
+                        ctx.data_mut(|d| d.insert_temp(id, (dir.clone(), now)));
+                        dir
+                    }
+                };
+                dir.map(|d| ThumbPlace::Local(Some(d)))
+            }
+            Some(proto) => {
+                if !self.settings.remote_thumbnails {
+                    return None;
+                }
+                let s = p.server.as_ref()?;
+                let port = if s.port == 0 { proto.default_port() } else { s.port };
+                let key = format!("{proto:?}://{}@{}:{port}/{}", s.username, s.host.trim().to_ascii_lowercase(), s.path.trim());
+                Some(ThumbPlace::Server { pane: p, key, max_size: self.settings.remote_thumb_max_mb as u64 * 1024 * 1024 })
+            }
+        }
+    }
+}
+
 fn paint_entry_file_icon(painter: &egui::Painter, tex: Option<&egui::TextureHandle>, center: Pos2, size: f32, name: &str) {
     if let Some(t) = tex {
         crate::file_icons::paint(painter, t, center, size, name);
@@ -2778,6 +2866,7 @@ impl App {
             let dragging_here: BTreeSet<String> = app.drag.as_ref().filter(|d| d.side == idx && d.dir == p.path).map(|d| d.items.iter().map(|i| i.name.clone()).collect()).unwrap_or_default();
             let mut targets: Vec<(Rect, DropTarget)> = Vec::new();
             let tex = app.file_icons.as_ref();
+            let thumb_place = app.thumb_place(idx, child.ctx());
             let out = sa.show_rows(&mut child, row_h, rows, |ui, range| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 for row in range {
@@ -2835,6 +2924,8 @@ impl App {
                                 }
                                 if e.is_dir {
                                     paint_folder_sized(painter, icon_c, 2.9, false);
+                                } else if let Some(t) = thumb_place.as_ref().and_then(|tp| tp.thumbnail(ui.ctx(), p, e)) {
+                                    paint_thumbnail(painter, &t, icon_c, 54.0);
                                 } else {
                                     paint_entry_file_icon(painter, tex, icon_c, 44.0, &e.name);
                                 }
@@ -3785,6 +3876,7 @@ impl App {
             self.file_icons = Some(crate::file_icons::load_atlas(&ctx));
         }
         self.poll();
+        crate::thumbs::poll(&ctx);
         // a dialog waiting for its turn opens before any keys reach what is behind it
         if self.dialog.is_none() {
             self.dialog = self.waiting_dialogs.pop_front();

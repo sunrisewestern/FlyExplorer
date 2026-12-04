@@ -18,6 +18,7 @@ mod sshconfig;
 mod smb;
 mod sync;
 mod theme;
+mod thumbs;
 mod ui;
 mod vfs;
 mod webdav;
