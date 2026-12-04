@@ -3,6 +3,7 @@
 mod actions;
 mod app;
 mod dialogs;
+mod dragout;
 mod favorites;
 mod file_icons;
 mod ftp;

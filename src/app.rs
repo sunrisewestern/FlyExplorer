@@ -585,6 +585,8 @@ pub struct App {
     pub closed: Vec<ClosedTab>,
     pub clip: Option<FileClip>,
     pub drag: Option<DragItems>,
+    /// Remote items being downloaded so they can be dragged out to other apps.
+    pub drag_prep: Option<crate::dragout::Prep>,
     /// Drop targets drawn this frame (the last one under the pointer wins).
     pub drop_targets: Vec<(egui::Rect, DropTarget)>,
     /// The drop target under the pointer in the last frame.
@@ -733,6 +735,7 @@ impl App {
             closed: Vec::new(),
             clip: None,
             drag: None,
+            drag_prep: None,
             drop_targets: Vec::new(),
             drop_hover: None,
             tab_drag: None,

@@ -691,42 +691,7 @@ struct NSRect {
     h: f64,
 }
 
-pub enum ExternalDragItem {
-    Local { path: PathBuf, is_dir: bool },
-    Remote { conn: crate::jobs::Conn, path: String, name: String, is_dir: bool },
-}
-
-struct RemotePromise {
-    conn: crate::jobs::Conn,
-    path: String,
-    name: String,
-    is_dir: bool,
-}
-
-static PROMISES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, RemotePromise>>> = std::sync::OnceLock::new();
 static DRAG_CLASSES: std::sync::Once = std::sync::Once::new();
-static PROMISE_QUEUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn promises_map() -> &'static std::sync::Mutex<std::collections::HashMap<usize, RemotePromise>> {
-    PROMISES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-fn download_remote_tree(conn: &crate::jobs::Conn, remote_path: &str, is_dir: bool, dest: &Path) -> Res<()> {
-    if !is_dir {
-        if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        return crate::jobs::lock(conn).download(remote_path, dest, &mut |_| {});
-    }
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let children = crate::jobs::lock(conn).list(remote_path)?;
-    for entry in children {
-        let child_remote = crate::vfs::join(remote_path, &entry.name);
-        let child_local = dest.join(&entry.name);
-        download_remote_tree(conn, &child_remote, entry.is_dir, &child_local)?;
-    }
-    Ok(())
-}
 
 unsafe extern "C" fn drag_source_mask(_this: Id, _sel: Sel, _session: Id, context: isize) -> usize {
     if context == 0 { 1 } else { usize::MAX } // NSDragOperationCopy outside app
@@ -734,112 +699,16 @@ unsafe extern "C" fn drag_source_mask(_this: Id, _sel: Sel, _session: Id, contex
 
 unsafe extern "C" fn drag_source_ended(_this: Id, _sel: Sel, _session: Id, _pt: NSPoint, _op: usize) {}
 
-unsafe extern "C" fn promise_file_name(this: Id, _sel: Sel, _provider: Id, _type: Id) -> Id {
-    let name = promises_map()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&(this as usize)).map(|p| p.name.clone()))
-        .unwrap_or_else(|| "file".to_string());
-    let cf = CFString::new(&name);
-    let ptr = cf.as_concrete_TypeRef() as Id;
-    unsafe {
-        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        send0(send0(ptr, sel("retain")), sel("autorelease"))
-    }
-}
-
-unsafe extern "C" fn promise_op_queue(_this: Id, _sel: Sel, _provider: Id) -> Id {
-    PROMISE_QUEUE.load(std::sync::atomic::Ordering::SeqCst) as Id
-}
-
-unsafe extern "C" fn promise_write_to_url(this: Id, _sel: Sel, _provider: Id, url: Id, completion: Id) {
-    let promise = promises_map().lock().ok().and_then(|mut m| m.remove(&(this as usize)));
-    let dest = if url.is_null() {
-        None
-    } else {
-        unsafe { CFURL::wrap_under_get_rule(url as CFURLRef) }.to_path()
-    };
-    let res = match (promise, dest) {
-        (Some(p), Some(d)) => download_remote_tree(&p.conn, &p.path, p.is_dir, &d),
-        _ => Err("Invalid destination for dragged file".into()),
-    };
-    unsafe {
-        let pool = objc_autoreleasePoolPush();
-        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        if !completion.is_null() {
-            let block = block2::RcBlock::copy(completion as *mut block2::Block<dyn Fn(Id)>);
-            let err_id = match res {
-                Ok(()) => std::ptr::null_mut(),
-                Err(msg) => {
-                    let err_fn: unsafe extern "C" fn(Id, Sel, Id, isize, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
-                    let dict_fn: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
-                    let dom = CFString::new("FlyExplorer");
-                    let key = CFString::new("NSLocalizedDescription");
-                    let val = CFString::new(&msg);
-                    let info = dict_fn(class("NSDictionary"), sel("dictionaryWithObject:forKey:"), val.as_concrete_TypeRef() as Id, key.as_concrete_TypeRef() as Id);
-                    err_fn(class("NSError"), sel("errorWithDomain:code:userInfo:"), dom.as_concrete_TypeRef() as Id, 1, info)
-                }
-            };
-            if let Some(b) = block {
-                b.call((err_id,));
-            }
-        }
-        let _ = send0(this, sel("autorelease"));
-        objc_autoreleasePoolPop(pool);
-    }
-}
-
 fn ensure_drag_classes() {
     DRAG_CLASSES.call_once(|| unsafe {
         let obj_cls = class("NSObject");
-        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
-        let set_isize: unsafe extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc_msgSend as *const ());
-        let q = send0(send0(class("NSOperationQueue"), sel("alloc")), sel("init"));
-        if !q.is_null() {
-            set_isize(q, sel("setMaxConcurrentOperationCount:"), 2);
-            PROMISE_QUEUE.store(q as usize, std::sync::atomic::Ordering::SeqCst);
-        }
-
         let src = objc_allocateClassPair(obj_cls, c"FlyDragSource".as_ptr(), 0);
         if !src.is_null() {
             class_addMethod(src, sel("draggingSession:sourceOperationMaskForDraggingContext:"), drag_source_mask as *const c_void, c"Q@:@q".as_ptr());
             class_addMethod(src, sel("draggingSession:endedAtPoint:operation:"), drag_source_ended as *const c_void, c"v@:@{CGPoint=dd}Q".as_ptr());
             objc_registerClassPair(src);
         }
-
-        let del = objc_allocateClassPair(obj_cls, c"FlyFilePromiseDelegate".as_ptr(), 0);
-        if !del.is_null() {
-            class_addMethod(del, sel("filePromiseProvider:fileNameForType:"), promise_file_name as *const c_void, c"@@:@@".as_ptr());
-            class_addMethod(del, sel("operationQueueForFilePromiseProvider:"), promise_op_queue as *const c_void, c"@@:@".as_ptr());
-            class_addMethod(del, sel("filePromiseProvider:writePromiseToURL:completionHandler:"), promise_write_to_url as *const c_void, c"v@:@@@".as_ptr());
-            objc_registerClassPair(del);
-        }
     });
-}
-
-fn uti_for_name(name: &str, is_dir: bool) -> String {
-    if is_dir {
-        return "public.folder".into();
-    }
-    let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("");
-    if !ext.is_empty() {
-        let ut_cls = class("UTType");
-        if !ut_cls.is_null() {
-            unsafe {
-                let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
-                let by_ext: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
-                let ext_cf = CFString::new(ext);
-                let ut = by_ext(ut_cls, sel("typeWithFilenameExtension:"), ext_cf.as_concrete_TypeRef() as Id);
-                if !ut.is_null() {
-                    let ident = send0(ut, sel("identifier"));
-                    if !ident.is_null() {
-                        return CFString::wrap_under_get_rule(ident as CFStringRef).to_string();
-                    }
-                }
-            }
-        }
-    }
-    "public.data".into()
 }
 
 /// Returns the `contentView` (`NSView*`) of the current macOS key window, if any.
@@ -855,10 +724,11 @@ pub fn window_ns_view_for_key() -> Option<*mut c_void> {
     }
 }
 
-/// Starts a native macOS AppKit drag session (`NSDraggingSession`) for local URLs and/or
-/// remote file promises (`NSFilePromiseProvider`) so items can be dropped onto Finder or
-/// any other macOS application.
-pub fn start_external_drag(ns_view: *mut c_void, items: Vec<ExternalDragItem>) -> bool {
+/// Starts a native macOS AppKit drag session (`NSDraggingSession`) carrying file URLs, so
+/// the items can be dropped onto Finder or any other app. Takes (path, is folder) pairs of
+/// files on this Mac: remote items are downloaded first (see `dragout`), since most apps
+/// (Chrome, Electron apps...) ignore file promises.
+pub fn start_external_drag(ns_view: *mut c_void, items: Vec<(PathBuf, bool)>) -> bool {
     if ns_view.is_null() || items.is_empty() {
         return false;
     }
@@ -873,7 +743,6 @@ pub fn start_external_drag(ns_view: *mut c_void, items: Vec<ExternalDragItem>) -
         let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
         let send1_void: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
         let set_size: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc_msgSend as *const ());
-        let init_promise: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
         let set_frame: unsafe extern "C" fn(Id, Sel, NSRect, Id) = std::mem::transmute(objc_msgSend as *const ());
         let pt_fn: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc_msgSend as *const ());
         let conv_pt: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint = std::mem::transmute(objc_msgSend as *const ());
@@ -891,35 +760,11 @@ pub fn start_external_drag(ns_view: *mut c_void, items: Vec<ExternalDragItem>) -
         for (idx, it) in items.into_iter().enumerate() {
             let offset = (idx as f64) * 3.0;
             let frame = NSRect { x: view_pt.x - 16.0 + offset, y: view_pt.y - 16.0 - offset, w: 32.0, h: 32.0 };
-            let (writer, icon): (Id, Id) = match it {
-                ExternalDragItem::Local { path, is_dir } => {
-                    let Some(url) = CFURL::from_path(&path, is_dir) else { continue };
-                    let raw = send0(send0(url.as_concrete_TypeRef() as Id, sel("retain")), sel("autorelease"));
-                    let pstr = CFString::new(&path.to_string_lossy());
-                    let ic = send1(ws, sel("iconForFile:"), pstr.as_concrete_TypeRef() as Id);
-                    (raw, ic)
-                }
-                ExternalDragItem::Remote { conn, path, name, is_dir } => {
-                    let del_cls = class("FlyFilePromiseDelegate");
-                    if del_cls.is_null() {
-                        continue;
-                    }
-                    let del = send0(send0(del_cls, sel("alloc")), sel("init"));
-                    if let Ok(mut map) = promises_map().lock() {
-                        map.insert(del as usize, RemotePromise { conn, path, name: name.clone(), is_dir });
-                    }
-                    let uti = CFString::new(&uti_for_name(&name, is_dir));
-                    let prov = init_promise(send0(class("NSFilePromiseProvider"), sel("alloc")), sel("initWithFileType:delegate:"), uti.as_concrete_TypeRef() as Id, del);
-                    let ftype = if is_dir {
-                        CFString::new("public.folder")
-                    } else {
-                        let ext = Path::new(&name).extension().and_then(|s| s.to_str()).unwrap_or("");
-                        CFString::new(if ext.is_empty() { "public.data" } else { ext })
-                    };
-                    let ic = send1(ws, sel("iconForFileType:"), ftype.as_concrete_TypeRef() as Id);
-                    (send0(prov, sel("autorelease")), ic)
-                }
-            };
+            let (path, is_dir) = it;
+            let Some(url) = CFURL::from_path(&path, is_dir) else { continue };
+            let writer = send0(send0(url.as_concrete_TypeRef() as Id, sel("retain")), sel("autorelease"));
+            let pstr = CFString::new(&path.to_string_lossy());
+            let icon = send1(ws, sel("iconForFile:"), pstr.as_concrete_TypeRef() as Id);
             if writer.is_null() {
                 continue;
             }
