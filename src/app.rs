@@ -6,7 +6,7 @@ use crate::favorites::{self, Favorite, Protocol};
 use crate::jobs::{self, lock, Conn, Item, Kind, Msg, Op, Output, Retry, Work};
 use crate::settings::{self, GroupBy, Policy, SavedClosedTab, Session, Settings, ViewMode, WindowSession, Workspace, WsTab};
 use crate::vfs::{self, Entry, Info, LocalVfs, Res, Vfs};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::{Index, IndexMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -125,6 +125,13 @@ pub struct Pane {
     /// Column view: listings of the folders around this one.
     pub cols: HashMap<String, Vec<Entry>>,
     pub cols_pending: HashSet<String>,
+    /// List view: unfolded folders, relative to `path` ("sub", "sub/deeper"). Their contents
+    /// sit in `entries` with `name` set to the relative path, after this folder's own entries.
+    pub expanded: BTreeSet<String>,
+    /// An entry to select once the unfolded folder holding it is listed again.
+    pub pending_select: Option<String>,
+    /// The latest listing asked for each unfolded folder; older answers are dropped.
+    pub sub_tokens: HashMap<String, u64>,
     /// Icon view: icons per row in the last frame (for arrow keys).
     pub grid_cols: usize,
     /// A listing started by sync browsing: failing quietly is fine.
@@ -177,6 +184,9 @@ impl Pane {
             size_cancel: Arc::new(AtomicBool::new(false)),
             cols: HashMap::new(),
             cols_pending: HashSet::new(),
+            expanded: BTreeSet::new(),
+            pending_select: None,
+            sub_tokens: HashMap::new(),
             grid_cols: 1,
             quiet_seq: None,
             blank: false,
@@ -200,7 +210,8 @@ impl Pane {
         p.protocol = self.protocol;
         p.server = self.server.clone();
         p.home = self.home.clone();
-        p.entries = self.entries.clone();
+        // unfolded folders stay with this tab (the twin is often sent somewhere else)
+        p.entries = self.entries.iter().filter(|e| e.depth() == 0).cloned().collect();
         p.view = self.view;
         p.sort = self.sort;
         p.asc = self.asc;
@@ -223,6 +234,19 @@ impl Pane {
     }
 
     pub fn sort_entries(&mut self, folders_first: bool) {
+        // the cursor and anchor are indices: keep them on the same entries
+        let name_at = |p: &Pane, i: Option<usize>| i.and_then(|c| p.entries.get(c)).map(|e| e.name.clone());
+        let (cur, anc) = (name_at(self, self.cursor), name_at(self, self.anchor));
+        self.sort_only(folders_first);
+        if cur.is_some() {
+            self.cursor = cur.and_then(|n| self.entries.iter().position(|e| e.name == n));
+        }
+        if anc.is_some() {
+            self.anchor = anc.and_then(|n| self.entries.iter().position(|e| e.name == n));
+        }
+    }
+
+    fn sort_only(&mut self, folders_first: bool) {
         let key = self.sort;
         let asc = self.asc;
         let sizes = &self.sizes;
@@ -248,22 +272,124 @@ impl Pane {
         });
     }
 
+    /// Indices into `entries` in the order they are shown. Contents of unfolded folders follow
+    /// their folder; with a filter, a folder stays while anything inside it matches.
     pub fn visible(&self, show_hidden: bool, filter: &str) -> Vec<usize> {
         let f = filter.trim().to_lowercase();
-        (0..self.entries.len())
-            .filter(|&i| {
-                let e = &self.entries[i];
-                (show_hidden || !e.hidden()) && (f.is_empty() || e.name.to_lowercase().contains(&f))
-            })
-            .collect()
+        let ok = |e: &Entry| (show_hidden || !e.hidden()) && (f.is_empty() || e.leaf().to_lowercase().contains(&f));
+        if self.expanded.is_empty() {
+            return (0..self.entries.len()).filter(|&i| ok(&self.entries[i])).collect();
+        }
+        // children of each folder, in sorted order
+        let mut kids: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            kids.entry(e.parent_rel()).or_default().push(i);
+        }
+        fn walk(p: &Pane, kids: &HashMap<&str, Vec<usize>>, at: &str, show_hidden: bool, ok: &dyn Fn(&Entry) -> bool, out: &mut Vec<usize>) {
+            let Some(list) = kids.get(at) else { return };
+            for &i in list {
+                let e = &p.entries[i];
+                if !show_hidden && e.hidden() {
+                    continue;
+                }
+                let mut sub = Vec::new();
+                if e.is_dir && p.expanded.contains(&e.name) {
+                    walk(p, kids, &e.name, show_hidden, ok, &mut sub);
+                }
+                if ok(e) || !sub.is_empty() {
+                    out.push(i);
+                    out.extend(sub);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &kids, "", show_hidden, &ok, &mut out);
+        out
+    }
+
+    /// What Select All takes: the rows shown, less unfolded folders shown only because
+    /// something inside them matches the filter (selecting one would take all of it).
+    pub fn selectable(&self, show_hidden: bool, filter: &str) -> Vec<usize> {
+        let f = filter.trim().to_lowercase();
+        self.visible(show_hidden, filter).into_iter().filter(|&i| f.is_empty() || self.entries[i].leaf().to_lowercase().contains(&f)).collect()
+    }
+
+    /// `path` relative to this pane's folder, when it is inside it.
+    pub fn rel_of(&self, path: &str) -> Option<String> {
+        let base = vfs::join(&self.path, "");
+        path.strip_prefix(&base).filter(|r| !r.is_empty()).map(|r| r.to_string())
+    }
+
+    /// The entry for a full path, when this pane shows it.
+    pub fn entry_at(&self, path: &str) -> Option<&Entry> {
+        let rel = self.rel_of(path)?;
+        self.entries.iter().find(|e| e.name == rel)
+    }
+
+    /// Where `dir` is shown in this pane: "" for its own folder, the relative path for an
+    /// unfolded one, None when it isn't shown.
+    fn sub_of(&self, dir: &str) -> Option<String> {
+        if dir.trim_end_matches('/') == self.path.trim_end_matches('/') { Some(String::new()) } else { self.rel_of(dir) }
+    }
+
+    /// Names shown in `dir` (this pane's folder, or an unfolded one).
+    pub fn names_in(&self, dir: &str) -> HashSet<String> {
+        let Some(sub) = self.sub_of(dir) else { return HashSet::new() };
+        self.entries.iter().filter(|e| e.parent_rel() == sub).map(|e| e.leaf().to_string()).collect()
+    }
+
+    /// The listing's name for `name` in `dir` (relative inside an unfolded folder).
+    pub fn key_in(&self, dir: &str, name: &str) -> String {
+        match self.sub_of(dir) {
+            Some(sub) if !sub.is_empty() => format!("{sub}/{name}"),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Names in this pane's own folder (not in unfolded subfolders).
+    pub fn own_names(&self) -> Vec<String> {
+        self.entries.iter().filter(|e| e.depth() == 0).map(|e| e.name.clone()).collect()
+    }
+
+    /// Folds every unfolded folder, dropping their contents from the listing.
+    pub fn fold_all(&mut self) {
+        if self.expanded.is_empty() && !self.entries.iter().any(|e| e.depth() > 0) {
+            return;
+        }
+        let keep = |n: &String| !n.contains('/');
+        // a cursor inside an unfolded folder goes away (not onto the folder, unseen)
+        let cur = self.cursor.and_then(|c| self.entries.get(c)).filter(|e| e.depth() == 0).map(|e| e.name.clone());
+        self.expanded.clear();
+        self.pending_select = None;
+        self.sub_tokens.clear();
+        self.entries.retain(|e| e.depth() == 0);
+        self.selected.retain(keep);
+        self.cursor = cur.and_then(|n| self.entries.iter().position(|e| e.name == n));
+        self.anchor = self.cursor;
     }
 
     pub fn selected_items(&self) -> Vec<Item> {
+        // an item inside a selected (unfolded) folder goes along with the folder, not again
+        let under_selected = |name: &str| {
+            let mut at = name;
+            while let Some((up, _)) = at.rsplit_once('/') {
+                if self.selected.contains(up) {
+                    return true;
+                }
+                at = up;
+            }
+            false
+        };
         self.entries
             .iter()
-            .filter(|e| self.selected.contains(&e.name))
+            .filter(|e| self.selected.contains(&e.name) && !under_selected(&e.name))
             .map(|e| Item::from_entry(&self.path, e))
             .collect()
+    }
+
+    /// The listing's name for an item of this pane (relative inside an unfolded folder).
+    pub fn key_of(&self, it: &Item) -> String {
+        self.rel_of(&it.path).unwrap_or_else(|| it.name.clone())
     }
 
     /// The selection, or the item under the cursor when nothing is selected.
@@ -289,13 +415,77 @@ impl Pane {
     }
 
     pub fn select_only(&mut self, name: &str) {
+        self.pending_select = None;
         if let Some(i) = self.entries.iter().position(|e| e.name == name) {
             self.selected = [name.to_string()].into_iter().collect();
             self.cursor = Some(i);
             self.anchor = Some(i);
             self.scroll_to_cursor = true;
+        } else if name.contains('/') {
+            // inside an unfolded folder that is being listed again
+            self.pending_select = Some(name.to_string());
         }
     }
+
+    /// Folds an unfolded folder (`rel`, relative to this folder), and everything inside it.
+    pub fn fold(&mut self, rel: &str) {
+        if !self.expanded.remove(rel) {
+            return;
+        }
+        let inside = format!("{rel}/");
+        let name_at = |p: &Pane, i: Option<usize>| i.and_then(|c| p.entries.get(c)).map(|e| e.name.clone());
+        let (cur, anc) = (name_at(self, self.cursor), name_at(self, self.anchor));
+        if self.pending_select.as_ref().is_some_and(|s| s.starts_with(&inside)) {
+            self.pending_select = None;
+        }
+        self.expanded.retain(|r| !r.starts_with(&inside));
+        self.entries.retain(|e| !e.name.starts_with(&inside));
+        let had = self.selected.len();
+        self.selected.retain(|n| !n.starts_with(&inside));
+        if self.selected.len() != had && self.selected.is_empty() {
+            // what was selected inside is now behind the folder
+            self.selected.insert(rel.to_string());
+        }
+        // a cursor inside the folder lands on the folder
+        let fix = |n: Option<String>| n.map(|n| if n.starts_with(&inside) { rel.to_string() } else { n });
+        let (cur, anc) = (fix(cur), fix(anc));
+        self.cursor = cur.and_then(|n| self.entries.iter().position(|e| e.name == n));
+        self.anchor = anc.and_then(|n| self.entries.iter().position(|e| e.name == n));
+    }
+
+    /// Drops what was listed for folders that are no longer there or no longer unfolded.
+    fn prune_tree(&mut self) {
+        loop {
+            let dirs: HashSet<String> = self.entries.iter().filter(|e| e.is_dir).map(|e| e.name.clone()).collect();
+            self.expanded.retain(|r| dirs.contains(r));
+            let before = self.entries.len();
+            let exp = &self.expanded;
+            self.entries.retain(|e| {
+                let up = e.parent_rel();
+                up.is_empty() || exp.contains(up)
+            });
+            if self.entries.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Runs `f` on the entries, then puts the cursor and anchor back on the same names.
+    fn keep_cursor(&mut self, f: impl FnOnce(&mut Pane)) {
+        let name_at = |p: &Pane, i: Option<usize>| i.and_then(|c| p.entries.get(c)).map(|e| e.name.clone());
+        let (cur, anc) = (name_at(self, self.cursor), name_at(self, self.anchor));
+        f(self);
+        let names: HashSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+        self.selected.retain(|n| names.contains(n.as_str()));
+        self.cursor = cur.and_then(|n| self.entries.iter().position(|e| e.name == n));
+        self.anchor = anc.and_then(|n| self.entries.iter().position(|e| e.name == n));
+    }
+}
+
+/// The folder items came from (the first one's, when they come from several unfolded
+/// folders), or `fallback` when there are none. Same-folder checks look at each item.
+pub fn items_dir(items: &[Item], fallback: &str) -> String {
+    items.first().and_then(|i| vfs::parent(&i.path)).unwrap_or_else(|| fallback.to_string())
 }
 
 /// One side of the window: its tabs and which one is showing.
@@ -545,7 +735,8 @@ pub enum Dialog {
         plan: Option<Res<Vec<crate::sync::Action>>>,
         cancel: Arc<AtomicBool>,
     },
-    MultiRename { rules: crate::rename::Rules, items: Vec<(String, bool)>, others: HashSet<String> },
+    /// `sub`: the folder the items are in, relative to the pane's ("" for the pane's own).
+    MultiRename { rules: crate::rename::Rules, items: Vec<(String, bool)>, others: HashSet<String>, sub: String },
     QuickSelect { pattern: String },
     Settings { tab: u8, recording: Option<crate::actions::Action>, filter: String },
     SaveWorkspace { name: String },
@@ -1097,6 +1288,7 @@ impl App {
         p.fwd.clear();
         p.error = None;
         p.cols.clear();
+        p.fold_all();
         p.path = home.clone();
         self.navigate(side, home, false, None);
     }
@@ -1438,8 +1630,22 @@ impl App {
             return;
         }
         let same_place = Arc::ptr_eq(&src, &dest.conn) || (src_local && dest.local);
-        let same_folder = same_place && vfs::same_dir(&src_dir, &dest.dir, src_local && dest.local);
+        let local = src_local && dest.local;
+        let in_dest = |i: &Item| vfs::parent(&i.path).is_some_and(|d| vfs::same_dir(&d, &dest.dir, local));
+        let same_folder = same_place && items.iter().all(in_dest);
         if same_folder && kind == Kind::Move {
+            return;
+        }
+        // items from several (unfolded) folders: those already there stay put
+        let mut items = items;
+        if same_place && kind == Kind::Move {
+            items.retain(|i| !in_dest(i));
+        }
+        // two items of one name (from different folders) would land on each other
+        // (ignoring case: the Mac's disks usually do)
+        let mut seen = HashSet::new();
+        if let Some(i) = items.iter().find(|i| !seen.insert(i.dst_name().to_lowercase())) {
+            self.dialog = Some(Dialog::Message(format!("More than one of the items is called “{}”, so they can't go into one folder together.", i.dst_name())));
             return;
         }
         // a folder can't go inside itself (two connections to one server are checked by the job)
@@ -1476,8 +1682,8 @@ impl App {
             return;
         }
         let p = &self.panes[src];
-        let (conn, dir, local) = (p.conn.clone(), p.path.clone(), !p.is_remote());
-        let known = Some(self.panes[1 - src].entries.iter().map(|e| e.name.clone()).collect());
+        let (conn, dir, local) = (p.conn.clone(), items_dir(&items, &p.path), !p.is_remote());
+        let known = Some(self.panes[1 - src].own_names());
         let dest = self.pane_dest(1 - src);
         self.transfer_items(kind, conn, dir, local, items, dest, known);
     }
@@ -1538,7 +1744,7 @@ impl App {
             Vec::new()
         };
         let pb_count = if local_paths.len() == items.len() { crate::mac::pasteboard_write_files(&local_paths) } else { crate::mac::pasteboard_change_count() };
-        self.clip = Some(FileClip { conn: p.conn.clone(), dir: p.path.clone(), items, cut, local: !p.is_remote(), pb_count });
+        self.clip = Some(FileClip { conn: p.conn.clone(), dir: items_dir(&items, &p.path), items, cut, local: !p.is_remote(), pb_count });
     }
 
     /// Whether ⌘V has something to paste (cheap: the system clipboard is read only when it changed).
@@ -1595,7 +1801,7 @@ impl App {
             return;
         }
         self.active = side;
-        self.drag = Some(DragItems { side, conn: p.conn.clone(), dir: p.path.clone(), items, local: !p.is_remote() });
+        self.drag = Some(DragItems { side, conn: p.conn.clone(), dir: items_dir(&items, &p.path), items, local: !p.is_remote() });
     }
 
     /// Drops what is being dragged. Within one disk it moves (⌥ copies); elsewhere it copies (⌘ moves).
@@ -1623,7 +1829,8 @@ impl App {
         let dest = Dest { conn: p.conn.clone(), dir: dir.clone(), title: p.title.clone(), local: !p.is_remote() };
         let same_place = Arc::ptr_eq(&d.conn, &dest.conn) || (d.local && dest.local);
         // dropped where they came from: nothing to do (with Option held, Finder makes copies)
-        if same_place && vfs::same_dir(&dir, &d.dir, d.local && dest.local) && !mods.alt {
+        let local = d.local && dest.local;
+        if same_place && d.items.iter().all(|i| vfs::parent(&i.path).is_some_and(|up| vfs::same_dir(&up, &dir, local))) && !mods.alt {
             return;
         }
         // dropped onto one of the dragged folders itself: cancel
@@ -1848,7 +2055,7 @@ impl App {
                 }
                 let by_name: HashMap<&str, &Item> = items.iter().map(|i| (i.name.as_str(), i)).collect();
                 let mut undo = Vec::new();
-                let mut back = Vec::new();
+                let mut back: BTreeMap<String, Vec<Item>> = BTreeMap::new();
                 let mut again = Vec::new();
                 for (s, d) in &output.created {
                     let Some(it) = by_name.get(s.as_str()) else { continue };
@@ -1861,7 +2068,7 @@ impl App {
                                 Op::RemoveTree { conn: dst.clone(), path: at, is_dir: it.is_dir }
                             });
                         }
-                        Kind::Move => back.push(Item {
+                        Kind::Move => back.entry(vfs::parent(&it.path).unwrap_or_else(|| src_dir.clone())).or_default().push(Item {
                             path: at,
                             name: d.clone(),
                             is_dir: it.is_dir,
@@ -1874,8 +2081,8 @@ impl App {
                     forward.to_name = Some(d.clone());
                     again.push(forward);
                 }
-                if kind == Kind::Move {
-                    undo.push(Op::Transfer { kind: Kind::Move, src: dst.clone(), items: back, dst: src.clone(), dst_dir: src_dir, policy: Policy::Replace });
+                for (dir, items) in back {
+                    undo.push(Op::Transfer { kind: Kind::Move, src: dst.clone(), items, dst: src.clone(), dst_dir: dir, policy: Policy::Replace });
                 }
                 let redo = vec![Op::Transfer { kind, src, items: again, dst, dst_dir, policy: Policy::Replace }];
                 Some((UndoEntry { label, undo, redo }, None))
@@ -1889,6 +2096,7 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Listed { uid, seq, path, result, select } => self.on_listed(uid, seq, path, result, select),
+                Msg::SubListed { uid, seq, token, rel, result, quiet } => self.on_sub_listed(uid, seq, token, rel, result, quiet),
                 Msg::ColListed { uid, path, result } => {
                     if let Some(p) = self.panes.by_uid(uid) {
                         p.cols_pending.remove(&path);
@@ -2139,19 +2347,28 @@ impl App {
         p.quiet_seq = None;
         let mut message = None;
         let mut note_local = None;
+        let mut relist: Vec<String> = Vec::new();
         match result {
             Ok(list) => {
                 let same = p.path == path;
                 p.path = path.clone();
-                p.entries = list;
                 p.error = None;
-                p.sort_entries(folders_first);
-                p.cols.insert(path.clone(), p.entries.clone());
+                p.cols.insert(path.clone(), list.clone());
                 if same {
-                    let names: BTreeSet<String> = p.entries.iter().map(|e| e.name.clone()).collect();
-                    p.selected.retain(|n| names.contains(n));
-                    p.cursor = p.cursor.filter(|&c| c < p.entries.len());
+                    // unfolded folders keep their contents until they are listed again
+                    p.keep_cursor(|p| {
+                        let nested: Vec<Entry> = std::mem::take(&mut p.entries).into_iter().filter(|e| e.depth() > 0).collect();
+                        p.entries = list;
+                        p.entries.extend(nested);
+                        p.prune_tree();
+                        p.sort_entries(folders_first);
+                    });
+                    relist = p.expanded.iter().cloned().collect();
                 } else {
+                    p.entries = list;
+                    p.sort_entries(folders_first);
+                    p.expanded.clear();
+                    p.pending_select = None;
                     p.selected.clear();
                     p.cursor = None;
                     p.anchor = None;
@@ -2172,6 +2389,7 @@ impl App {
                 } else if p.path == path || p.entries.is_empty() {
                     p.path = path;
                     p.entries.clear();
+                    p.expanded.clear();
                     p.error = Some(e);
                 } else {
                     // stay where we were and say what went wrong
@@ -2184,6 +2402,10 @@ impl App {
         }
         if let Some(m) = message {
             self.dialog.get_or_insert(Dialog::Message(m));
+        }
+        for rel in relist {
+            // folders gone meanwhile fold without a word
+            self.list_sub(uid, rel, true);
         }
         if let Some(path) = note_local {
             self.settings.note_recent(&path);
@@ -2219,6 +2441,91 @@ impl App {
                 ctx.request_repaint();
             }
         });
+    }
+
+    /// Whether a pane's List view shows folders that fold and unfold (not when grouped).
+    pub fn folding(&self, side: usize) -> bool {
+        let p = &self.panes[side];
+        self.settings.fold_folders && p.view == ViewMode::List && p.group_by == GroupBy::None
+    }
+
+    /// List view: unfolds a folder, or folds it when it is unfolded (`rel` is relative to
+    /// the pane's folder).
+    pub fn toggle_fold(&mut self, side: usize, rel: &str) {
+        if self.panes[side].expanded.contains(rel) {
+            self.panes[side].fold(rel);
+        } else {
+            self.unfold(side, rel);
+        }
+    }
+
+    pub fn unfold(&mut self, side: usize, rel: &str) {
+        let p = &mut self.panes[side];
+        if !p.entries.iter().any(|e| e.foldable() && e.name == rel) || !p.expanded.insert(rel.to_string()) {
+            return;
+        }
+        let uid = p.uid;
+        self.list_sub(uid, rel.to_string(), false);
+    }
+
+    /// Lists an unfolded folder in the background; the answer is dropped when the pane has
+    /// moved on (a new listing) or the folder was folded meanwhile.
+    fn list_sub(&mut self, uid: u64, rel: String, quiet: bool) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let Some(p) = self.panes.by_uid(uid) else { return };
+        let token = next_uid();
+        p.sub_tokens.insert(rel.clone(), token);
+        let (seq, conn, path) = (p.seq, p.conn.clone(), vfs::join(&p.path, &rel));
+        std::thread::spawn(move || {
+            let result = lock(&conn).list(&path);
+            let _ = tx.send(Msg::SubListed { uid, seq, token, rel, result, quiet });
+            ctx.request_repaint();
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_sub_listed(&mut self, uid: u64, seq: u64, token: u64, rel: String, result: Res<Vec<Entry>>, quiet: bool) {
+        let folders_first = self.settings.folders_first;
+        let auto_sizes = self.settings.auto_folder_sizes;
+        let Some(p) = self.panes.by_uid(uid) else { return };
+        if seq != p.seq || !p.expanded.contains(&rel) || p.sub_tokens.get(&rel) != Some(&token) {
+            return;
+        }
+        p.sub_tokens.remove(&rel);
+        let list = match result {
+            Ok(list) => list,
+            Err(e) => {
+                p.fold(&rel);
+                if quiet {
+                    return;
+                }
+                let msg = format!("“{}” can't be unfolded: {e}", vfs::file_name(&rel));
+                self.dialog.get_or_insert(Dialog::Message(msg));
+                return;
+            }
+        };
+        let dirs: Vec<String> = list.iter().filter(|e| e.is_dir).map(|e| format!("{rel}/{}", e.name)).collect();
+        p.keep_cursor(|p| {
+            // this folder's contents are replaced; what was inside folders now gone goes too
+            p.entries.retain(|e| e.parent_rel() != rel);
+            p.entries.extend(list.into_iter().map(|mut e| {
+                e.name = format!("{rel}/{}", e.name);
+                e
+            }));
+            p.prune_tree();
+            p.sort_entries(folders_first);
+        });
+        // a selection waiting on this folder: made now, or given up
+        if let Some(s) = p.pending_select.clone().filter(|s| s.rsplit_once('/').map(|(up, _)| up) == Some(rel.as_str())) {
+            p.pending_select = None;
+            if p.entries.iter().any(|e| e.name == s) {
+                p.select_only(&s);
+            }
+        }
+        if auto_sizes && !p.is_remote() {
+            self.calc_sizes(uid, Some(dirs));
+        }
     }
 
     /// Column view: lists a folder that isn't known yet.
@@ -2314,6 +2621,24 @@ impl App {
             }
             return;
         }
+        // list: right unfolds the folder under the cursor, left folds it (or goes to the
+        // folder holding it)
+        if view == ViewMode::List && self.folding(a) && (pressed(egui::Key::ArrowLeft) || pressed(egui::Key::ArrowRight)) {
+            let right = pressed(egui::Key::ArrowRight);
+            let p = &self.panes[a];
+            let Some(e) = p.cursor.and_then(|c| p.entries.get(c)) else { return };
+            let (name, up, is_dir) = (e.name.clone(), e.parent_rel().to_string(), e.foldable());
+            if right {
+                if is_dir {
+                    self.unfold(a, &name);
+                }
+            } else if p.expanded.contains(&name) {
+                self.panes[a].fold(&name);
+            } else if !up.is_empty() {
+                self.panes[a].select_only(&up);
+            }
+            return;
+        }
         let step: isize = match view {
             ViewMode::Icons => {
                 let cols = self.panes[a].grid_cols.max(1) as isize;
@@ -2368,7 +2693,7 @@ impl App {
         if !typed.is_empty() {
             let t = typed.to_lowercase();
             let p = &mut self.panes[a];
-            if let Some(&idx) = shown.iter().find(|&&i| p.entries[i].name.to_lowercase().starts_with(&t)) {
+            if let Some(&idx) = shown.iter().find(|&&i| p.entries[i].leaf().to_lowercase().starts_with(&t)) {
                 p.selected = [p.entries[idx].name.clone()].into_iter().collect();
                 p.cursor = Some(idx);
                 p.anchor = Some(idx);
@@ -2391,11 +2716,13 @@ impl App {
         let items = p.target_items();
         if items.len() == 1 {
             let item = &items[0];
+            // `old` is the entry's name in the listing: relative, inside an unfolded folder
+            let old = p.rel_of(&item.path).unwrap_or_else(|| item.name.clone());
             self.pending_rename = None;
             self.inline_edit = Some(InlineEdit {
                 side,
                 dir: p.path.clone(),
-                kind: InlineKind::Rename { old: item.name.clone(), is_dir: item.is_dir },
+                kind: InlineKind::Rename { old, is_dir: item.is_dir },
                 text: item.name.clone(),
                 init: true,
             });
@@ -2439,8 +2766,13 @@ impl App {
         }
         match edit.kind {
             InlineKind::Rename { old, .. } => {
-                if name != old {
-                    self.rename_batch(edit.side, vec![(old.clone(), name)], &format!("Rename of “{old}”"));
+                let new = match old.rsplit_once('/') {
+                    Some((up, _)) => format!("{up}/{name}"),
+                    None => name,
+                };
+                if new != old {
+                    let label = format!("Rename of “{}”", vfs::file_name(&old));
+                    self.rename_batch(edit.side, vec![(old, new)], &label);
                 }
             }
             InlineKind::NewFolder => {
@@ -2466,16 +2798,24 @@ impl App {
 
     pub fn open_multi_rename(&mut self, side: usize) {
         let p = &self.panes[side];
-        let items: Vec<(String, bool)> = p.target_items().iter().map(|i| (i.name.clone(), i.is_dir)).collect();
-        if items.is_empty() {
+        let targets = p.target_items();
+        if targets.is_empty() {
             return;
         }
+        // names are edited within one folder: the items' own, which may be an unfolded one
+        let dir = items_dir(&targets, "");
+        let Some(sub) = p.sub_of(&dir).filter(|_| targets.iter().all(|t| vfs::parent(&t.path).as_deref() == Some(dir.as_str()))) else {
+            self.dialog = Some(Dialog::Message("Multi-Rename works on items in one folder. Select items from a single folder.".into()));
+            return;
+        };
+        let items: Vec<(String, bool)> = targets.iter().map(|i| (i.name.clone(), i.is_dir)).collect();
         let chosen: HashSet<&str> = items.iter().map(|(n, _)| n.as_str()).collect();
-        let others = p.entries.iter().map(|e| e.name.clone()).filter(|n| !chosen.contains(n.as_str())).collect();
-        self.dialog = Some(Dialog::MultiRename { rules: crate::rename::Rules::default(), items, others });
+        let others = p.entries.iter().filter(|e| e.parent_rel() == sub).map(|e| e.leaf().to_string()).filter(|n| !chosen.contains(n.as_str())).collect();
+        self.dialog = Some(Dialog::MultiRename { rules: crate::rename::Rules::default(), items, others, sub });
     }
 
-    /// Renames in the active folder, recorded for undo. `pairs` are (old name, new name).
+    /// Renames in the active folder, recorded for undo. `pairs` are (old name, new name),
+    /// relative to the pane's folder ("sub/name" inside an unfolded folder).
     pub fn rename_batch(&mut self, side: usize, pairs: Vec<(String, String)>, label: &str) {
         let p = &self.panes[side];
         let (conn, dir, uid) = (p.conn.clone(), p.path.clone(), p.uid);
@@ -2488,7 +2828,7 @@ impl App {
             .rev()
             .map(|(a, b)| Op::Rename { conn: conn.clone(), from: vfs::join(&dir, b), to: vfs::join(&dir, a) })
             .collect();
-        let select = pairs.last().map(|(_, b)| (uid, b.clone())).filter(|(_, b)| !b.starts_with(".flyexplorer-rename"));
+        let select = pairs.last().map(|(_, b)| (uid, b.clone())).filter(|(_, b)| !vfs::file_name(b).starts_with(".flyexplorer-rename"));
         self.run_ops(label, ops, undo, select);
     }
 
@@ -2619,7 +2959,7 @@ impl App {
         let p = &self.panes[a];
         let (path, select) = match p.target_items().first() {
             Some(it) if it.is_dir => (it.path.clone(), None),
-            Some(it) => (p.path.clone(), Some(it.name.clone())),
+            Some(it) => (vfs::parent(&it.path).unwrap_or_else(|| p.path.clone()), Some(it.name.clone())),
             None => (p.path.clone(), None),
         };
         self.open_path_in_tab(a, if other { 1 - a } else { a }, path, select);
@@ -2664,30 +3004,37 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let names: HashSet<String> = p.entries.iter().map(|e| e.name.clone()).collect();
-        let mut taken = names.clone();
-        let items: Vec<Item> = items
-            .into_iter()
-            .map(|mut it| {
-                let n = vfs::copy_name(&it.name, it.is_dir, &|x| taken.contains(x));
-                taken.insert(n.clone());
-                it.to_name = Some(n);
-                it
-            })
-            .collect();
-        let (conn, dir, uid) = (p.conn.clone(), p.path.clone(), p.uid);
+        let (conn, uid) = (p.conn.clone(), p.uid);
         let local = !p.is_remote();
-        let undo = items
-            .iter()
-            .map(|it| {
+        // each copy goes next to its original (items can come from unfolded folders)
+        let mut by_dir: BTreeMap<String, Vec<Item>> = BTreeMap::new();
+        for it in items {
+            by_dir.entry(vfs::parent(&it.path).unwrap_or_else(|| p.path.clone())).or_default().push(it);
+        }
+        let (mut ops, mut undo, mut all, mut select) = (Vec::new(), Vec::new(), Vec::new(), None);
+        for (dir, items) in by_dir {
+            let mut taken = p.names_in(&dir);
+            let items: Vec<Item> = items
+                .into_iter()
+                .map(|mut it| {
+                    let n = vfs::copy_name(&it.name, it.is_dir, &|x| taken.contains(x));
+                    taken.insert(n.clone());
+                    it.to_name = Some(n);
+                    it
+                })
+                .collect();
+            for it in &items {
                 let at = vfs::join(&dir, it.dst_name());
-                if local { Op::Trash { conn: conn.clone(), path: at } } else { Op::RemoveTree { conn: conn.clone(), path: at, is_dir: it.is_dir } }
-            })
-            .collect();
-        let select = items.last().map(|it| (uid, it.dst_name().to_string()));
-        let label = format!("Duplicate of {}", Self::what(&items));
-        let op = Op::Transfer { kind: Kind::Copy, src: conn.clone(), items, dst: conn, dst_dir: dir, policy: Policy::Rename };
-        self.run_ops(&label, vec![op], undo, select);
+                undo.push(if local { Op::Trash { conn: conn.clone(), path: at } } else { Op::RemoveTree { conn: conn.clone(), path: at, is_dir: it.is_dir } });
+            }
+            if let Some(it) = items.last() {
+                select = Some((uid, p.key_in(&dir, it.dst_name())));
+            }
+            all.extend(items.iter().cloned());
+            ops.push(Op::Transfer { kind: Kind::Copy, src: conn.clone(), items, dst: conn.clone(), dst_dir: dir, policy: Policy::Rename });
+        }
+        let label = format!("Duplicate of {}", Self::what(&all));
+        self.run_ops(&label, ops, undo, select);
     }
 
     pub fn make_links(&mut self, side: usize, alias: bool) {
@@ -2696,17 +3043,20 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let names: HashSet<String> = p.entries.iter().map(|e| e.name.clone()).collect();
-        let (conn, dir, uid) = (p.conn.clone(), p.path.clone(), p.uid);
+        let (conn, uid) = (p.conn.clone(), p.uid);
         let mut ops = Vec::new();
         let mut undo = Vec::new();
         let mut last = None;
-        let mut taken = names;
+        // each link goes next to its original (items can come from unfolded folders)
+        let mut taken: HashMap<String, HashSet<String>> = HashMap::new();
         for it in &items {
+            let dir = vfs::parent(&it.path).unwrap_or_else(|| p.path.clone());
+            let taken = taken.entry(dir.clone()).or_insert_with(|| p.names_in(&dir));
             let base = if alias { format!("{} alias", it.name) } else { format!("{} symlink", it.name) };
             let name = vfs::unique_name(&base, false, &|x| taken.contains(x));
             taken.insert(name.clone());
             let path = vfs::join(&dir, &name);
+            let name = p.key_in(&dir, &name);
             if alias {
                 ops.push(Op::Alias { conn: conn.clone(), target: it.path.clone(), path: path.clone() });
             } else {
@@ -2722,7 +3072,7 @@ impl App {
     pub fn toggle_tag(&mut self, side: usize, tag: &str) {
         let p = &self.panes[side];
         let items = p.target_items();
-        let all_have = !items.is_empty() && items.iter().all(|it| p.entries.iter().any(|e| e.name == it.name && e.tags.iter().any(|t| t == tag)));
+        let all_have = !items.is_empty() && items.iter().all(|it| p.entry_at(&it.path).is_some_and(|e| e.tags.iter().any(|t| t == tag)));
         let conn = p.conn.clone();
         let mut ops = Vec::new();
         let mut undo = Vec::new();
@@ -2730,7 +3080,7 @@ impl App {
             return;
         }
         for it in &items {
-            let old: Vec<String> = p.entries.iter().find(|e| e.name == it.name).map(|e| e.tags.clone()).unwrap_or_default();
+            let old: Vec<String> = p.entry_at(&it.path).map(|e| e.tags.clone()).unwrap_or_default();
             let mut new = old.clone();
             if all_have {
                 new.retain(|t| t != tag);
@@ -2753,7 +3103,7 @@ impl App {
         let p = &mut self.panes[a];
         for i in shown {
             let n = p.entries[i].name.clone();
-            if vfs::matches_any(&pats, &n) {
+            if vfs::matches_any(&pats, p.entries[i].leaf()) {
                 if select {
                     p.selected.insert(n);
                 } else {
@@ -2819,7 +3169,7 @@ impl App {
 
     /// Apps that can open files like `name`, cached by extension.
     pub fn apps_for(&mut self, side: usize, name: &str) -> Vec<crate::mac::AppInfo> {
-        let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        let ext = vfs::file_name(name).rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
         if let Some(v) = self.apps_cache.get(&ext) {
             return v.clone();
         }
@@ -3050,7 +3400,8 @@ impl App {
             Open => {
                 let items = self.panes[a].target_items();
                 if items.len() == 1 {
-                    self.open_entry(a, &items[0].name);
+                    let key = self.panes[a].key_of(&items[0]);
+                    self.open_entry(a, &key);
                 } else {
                     let files = items.into_iter().filter(|i| !i.is_dir).map(|i| i.path).collect::<Vec<_>>();
                     if !files.is_empty() {
@@ -3091,12 +3442,12 @@ impl App {
             Undo => self.undo_last(),
             Redo => self.redo_last(),
             SelectAll => {
-                let shown = self.panes[a].visible(self.show_hidden(), &self.filter);
+                let shown = self.panes[a].selectable(self.show_hidden(), &self.filter);
                 let p = &mut self.panes[a];
                 p.selected = shown.iter().map(|&i| p.entries[i].name.clone()).collect();
             }
             InvertSelection => {
-                let shown = self.panes[a].visible(self.show_hidden(), &self.filter);
+                let shown = self.panes[a].selectable(self.show_hidden(), &self.filter);
                 let p = &mut self.panes[a];
                 p.selected = shown.iter().map(|&i| p.entries[i].name.clone()).filter(|n| !p.selected.contains(n)).collect();
             }
@@ -3133,7 +3484,7 @@ impl App {
             }
             CalcSize => {
                 let p = &self.panes[a];
-                let names: Vec<String> = p.target_items().into_iter().filter(|i| i.is_dir).map(|i| i.name).collect();
+                let names: Vec<String> = p.target_items().iter().filter(|i| i.is_dir).map(|i| p.key_of(i)).collect();
                 let uid = p.uid;
                 self.calc_sizes(uid, if names.is_empty() { None } else { Some(names) });
             }
@@ -3188,7 +3539,7 @@ impl App {
             }
         };
         let p = &self.panes[self.active];
-        for e in p.entries.iter().filter(|e| self.show_hidden() || !e.hidden()) {
+        for e in p.visible(self.show_hidden(), "").into_iter().map(|i| &p.entries[i]) {
             add(e.name.clone(), if e.is_dir { "folder here" } else { "file here" }, QoTarget::Entry(e.name.clone()), 3);
         }
         for f in &self.favorites {
@@ -3353,13 +3704,21 @@ pub fn synced_path(from: &str, to: &str, other: &str) -> Option<String> {
 fn local_copies(conn: &Conn, paths: &[String]) -> Res<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut c = lock(conn);
+    let mut used = HashSet::new();
     for path in paths {
         match c.local_path(path) {
             Some(p) => out.push(p),
             None => {
-                let dir = std::env::temp_dir().join("FlyExplorer open");
+                // two files of one name (from unfolded folders) each get their own copy
+                let name = vfs::file_name(path);
+                let mut dir = std::env::temp_dir().join("FlyExplorer open");
+                let mut n = 1;
+                while !used.insert(dir.join(name.to_lowercase())) {
+                    n += 1;
+                    dir = std::env::temp_dir().join("FlyExplorer open").join(n.to_string());
+                }
                 let _ = std::fs::create_dir_all(&dir);
-                let to = dir.join(vfs::file_name(path));
+                let to = dir.join(&name);
                 c.download(path, &to, &mut |_| {})?;
                 out.push(to);
             }

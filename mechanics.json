@@ -42,6 +42,8 @@
     {"name": "find result limit", "group": "browsing", "value": 5000, "estimated": true},
     {"name": "text encodings", "group": "connections", "value": "UTF-8 plus 19 legacy encodings (Japanese, Chinese, Korean, Cyrillic, European, Middle Eastern, Asian)", "source": "textEncoding favorite property; list estimated"},
     {"name": "views", "group": "browsing", "value": "list, icons, columns", "estimated": true},
+    {"name": "fold folders in list view", "group": "browsing", "value": "disclosure triangles in ungrouped List view, on by default (settings.json 'fold_folders'); right/left arrow unfold/fold", "estimated": true},
+    {"name": "up button", "group": "look", "value": "Enclosing Folder (Cmd+Up) beside Back and Forward, always shown", "estimated": true},
     {"name": "icon cell", "group": "look", "value": [100, 96], "unit": "pt", "estimated": true},
     {"name": "column width (columns view)", "group": "look", "value": 230, "unit": "pt", "estimated": true},
     {"name": "quick look", "group": "files", "value": "macOS Quick Look (qlmanage -p)", "estimated": true},

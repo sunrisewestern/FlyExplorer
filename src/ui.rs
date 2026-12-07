@@ -63,7 +63,7 @@ pub fn kind_of(e: &Entry) -> String {
     if e.is_dir {
         return if e.name.ends_with(".app") { "Application".into() } else { "Folder".into() };
     }
-    let ext = e.name.rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
+    let ext = e.leaf().rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
     let k = match ext.as_str() {
         "" => "Document".into(),
         "txt" | "md" => "Plain Text".into(),
@@ -379,10 +379,7 @@ fn icon(p: &egui::Painter, c: Pos2, ic: Ic, col: Color32) {
             p.line_segment([c + Vec2::new(3.0, -6.5), c + Vec2::new(3.0, 6.0)], thin);
             poly(p, c, &[(0.0, 3.0), (3.0, 6.5), (6.0, 3.0)], false, thin);
         }
-        Ic::Up => {
-            p.line_segment([c + Vec2::new(0.0, 6.5), c + Vec2::new(0.0, -6.0)], thin);
-            poly(p, c, &[(-4.5, -1.5), (0.0, -6.5), (4.5, -1.5)], false, thin);
-        }
+        Ic::Up => poly(p, c, &[(-6.5, 3.0), (0.0, -3.0), (6.5, 3.0)], false, Stroke::new(2.0, col)),
         Ic::NewTab => {
             p.rect_stroke(r(16.0, 13.0), CornerRadius::same(2), thin, StrokeKind::Middle);
             p.line_segment([c + Vec2::new(0.0, -3.5), c + Vec2::new(0.0, 3.5)], thin);
@@ -528,6 +525,8 @@ enum Cmd {
     Sort(SortKey),
     Group(GroupBy),
     ToggleGroup(String),
+    /// List view: unfold or fold the folder with this (relative) name.
+    Fold(String),
     ToggleColumn(ListColumn),
     ResetColumns,
     BgClick,
@@ -577,7 +576,7 @@ fn entry_menu(ui: &mut egui::Ui, app: &App, e: &Entry, local_like: bool, cmds: &
     use Action::*;
     act_button(ui, app, Open, cmds);
     if !e.is_dir {
-        let ext = e.name.rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
+        let ext = e.leaf().rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
         ui.menu_button("Open With", |ui| match app.apps_cache.get(&ext) {
             Some(apps) if !apps.is_empty() => {
                 for a in apps.iter().take(25) {
@@ -689,7 +688,7 @@ fn background_menu(ui: &mut egui::Ui, app: &App, idx: usize, cmds: &mut Vec<Cmd>
 // ------------------------------------------------------------------ toolbar
 
 /// What the toolbar can show (Customize Toolbar…): id, title.
-pub const TOOL_ITEMS: [(&str, &str); 23] = [
+pub const TOOL_ITEMS: [(&str, &str); 22] = [
     ("view", "View: List, Icons, Columns"),
     ("sort", "Sort & Group"),
     ("layout", "Pane Layout"),
@@ -707,7 +706,6 @@ pub const TOOL_ITEMS: [(&str, &str); 23] = [
     ("copy", "Copy to Other Pane"),
     ("move", "Move to Other Pane"),
     ("swap", "Swap Panes"),
-    ("up", "Enclosing Folder"),
     ("home", "Home"),
     ("newtab", "New Tab"),
     ("sidebar", "Show or Hide Sidebar"),
@@ -739,7 +737,6 @@ pub fn tool_preview_icons(id: &str) -> Vec<Ic> {
         "copy" => vec![Ic::CopyOther],
         "move" => vec![Ic::MoveOther],
         "swap" => vec![Ic::Swap],
-        "up" => vec![Ic::Up],
         "home" => vec![Ic::Home],
         "newtab" => vec![Ic::NewTab],
         "sidebar" => vec![Ic::Sidebar],
@@ -826,7 +823,6 @@ fn tool_item(ui: &mut egui::Ui, app: &App, id: &str, tip: &dyn Fn(Action, &str) 
         "copy" => one(ui, Ic::CopyOther, Action::CopyToOther, false, "Copy to Other Pane"),
         "move" => one(ui, Ic::MoveOther, Action::MoveToOther, false, "Move to Other Pane"),
         "swap" => one(ui, Ic::Swap, Action::SwapPanes, false, "Swap Panes"),
-        "up" => one(ui, Ic::Up, Action::Up, false, "Enclosing Folder"),
         "home" => one(ui, Ic::Home, Action::Home, false, "Home"),
         "newtab" => one(ui, Ic::NewTab, Action::NewTab, false, "New Tab"),
         "sidebar" => one(ui, Ic::Sidebar, Action::ToggleSidebar, !s.sidebar_hidden, "Show or Hide Sidebar"),
@@ -910,12 +906,16 @@ impl App {
         if app.settings.sidebar_hidden && tool_button(ui, Ic::Sidebar, true, false, &tip(Action::ToggleSidebar, "Show Sidebar"), 34.0).clicked() {
             cmds.push(Cmd::Act(Action::ToggleSidebar));
         }
-        capsule_glass(ui, 2, 32.0, glass, |ui| {
+        capsule_glass(ui, 3, 32.0, glass, |ui| {
             if tool_button(ui, Ic::Back, app.enabled(Action::Back), false, &tip(Action::Back, "Back"), 32.0).clicked() {
                 cmds.push(Cmd::Act(Action::Back));
             }
             if tool_button(ui, Ic::Forward, app.enabled(Action::Forward), false, &tip(Action::Forward, "Forward"), 32.0).clicked() {
                 cmds.push(Cmd::Act(Action::Forward));
+            }
+            // one folder up (the enclosing folder), not back through history
+            if tool_button(ui, Ic::Up, app.enabled(Action::Up), false, &tip(Action::Up, "Enclosing Folder"), 32.0).clicked() {
+                cmds.push(Cmd::Act(Action::Up));
             }
         });
         ui.add_space(4.0);
@@ -931,7 +931,7 @@ impl App {
         groups.retain(|g| !g.is_empty());
         let group_w = |g: &Vec<&str>| g.iter().map(|id| if matches!(*id, "view" | "layout") { 3.0 } else { 1.0 }).sum::<f32>() * 34.0 + 8.0;
         // a narrow window leaves out the first groups, then narrows the filter: the title and
-        // the back/forward buttons keep their room
+        // the back/forward/up buttons keep their room
         let room = ui.available_width() - 90.0;
         let fixed = 12.0 + 20.0 + 8.0;
         let mut first = 0;
@@ -1506,6 +1506,7 @@ impl App {
                 Cmd::Click(i, mods, double) => {
                     self.active = idx;
                     self.pending_rename = None;
+                    self.panes[idx].pending_select = None;
                     let shown = self.panes[idx].visible(self.show_hidden(), &self.filter);
                     let p = &mut self.panes[idx];
                     let Some(name) = p.entries.get(i).map(|e| e.name.clone()) else { continue };
@@ -1571,6 +1572,11 @@ impl App {
                         p.collapsed_groups.clear();
                     }
                 }
+                Cmd::Fold(rel) => {
+                    self.active = idx;
+                    self.pending_rename = None;
+                    self.toggle_fold(idx, &rel);
+                }
                 Cmd::ToggleGroup(key) => {
                     let p = &mut self.panes[idx];
                     if !p.collapsed_groups.remove(&key) {
@@ -1599,6 +1605,7 @@ impl App {
                 Cmd::BgClick => {
                     self.active = idx;
                     self.pending_rename = None;
+                    self.panes[idx].pending_select = None;
                     self.panes[idx].selected.clear();
                 }
                 Cmd::Disconnect => self.disconnect(idx),
@@ -2303,6 +2310,16 @@ impl App {
         } else {
             self.drop_targets.push((full, DropTarget::Pane(idx)));
             self.drop_targets.extend(crumb_targets);
+            // folders unfold only in an ungrouped List view, with the setting on
+            if !self.folding(idx) {
+                self.panes[idx].fold_all();
+            }
+            // a rename of a row that was folded away ends
+            if let Some(InlineEdit { side, kind: InlineKind::Rename { old, .. }, .. }) = &self.inline_edit {
+                if *side == idx && !self.panes[idx].entries.iter().any(|e| &e.name == old) {
+                    self.inline_edit = None;
+                }
+            }
             match self.panes[idx].view {
                 ViewMode::List => self.list_view(ui, idx, body, &mut cmds),
                 ViewMode::Icons => self.icon_view(ui, idx, body, &mut cmds),
@@ -2496,7 +2513,7 @@ impl App {
                 0
             } else {
                 rows.iter()
-                    .position(|r| matches!(r, ListRow::Item { entry_idx, .. } if !self.panes[idx].entries[*entry_idx].is_dir))
+                    .position(|r| matches!(r, ListRow::Item { entry_idx, .. } if !self.panes[idx].entries[*entry_idx].is_dir && self.panes[idx].entries[*entry_idx].depth() == 0))
                     .unwrap_or(rows.len())
             };
             rows.insert(at.min(rows.len()), ListRow::Draft);
@@ -2557,9 +2574,13 @@ impl App {
             let p = &app.panes[idx];
             let local_like = p.local_like();
             let sel_color = if is_active { pal.sel_active } else { pal.sel_inactive };
-            let dragging_here: BTreeSet<String> = app.drag.as_ref().filter(|d| d.side == idx && d.dir == p.path).map(|d| d.items.iter().map(|i| i.name.clone()).collect()).unwrap_or_default();
+            // the items being dragged, by path (they can come from unfolded folders)
+            let dragging_here: BTreeSet<String> = app.drag.as_ref().filter(|d| d.side == idx).map(|d| d.items.iter().map(|i| i.path.clone()).collect()).unwrap_or_default();
             let mut targets: Vec<(Rect, DropTarget)> = Vec::new();
             let tex = app.file_icons.as_ref();
+            // disclosure triangles: rows move right to make room, and by one step per level
+            let folding = app.folding(idx);
+            let fold_w = if folding { 14.0 } else { 0.0 };
             let out = sa.show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for r_idx in range {
@@ -2585,13 +2606,14 @@ impl App {
                             let pill = rect.shrink2(Vec2::new(8.0, 0.0));
                             painter.rect_filled(pill, CornerRadius::same(5), sel_color);
                             if let Some(ed) = inline.as_mut() {
-                                let ic = Pos2::new(rect.left() + 30.0, rect.center().y);
+                                let ic = Pos2::new(rect.left() + 30.0 + fold_w, rect.center().y);
                                 if ed.kind == InlineKind::NewFolder {
                                     paint_folder(painter, ic, is_active);
                                 } else {
                                     paint_entry_file_icon(painter, tex, ic, 16.0, &ed.text);
                                 }
-                                let layout = columns_for(rect, &visible_cols, &app.settings);
+                                let mut layout = columns_for(rect, &visible_cols, &app.settings);
+                                layout.name = layout.name.with_min_x((layout.name.left() + fold_w).min(layout.name.right()));
                                 paint_inline_edit(ui, layout.name, ed, cmds);
                             }
                         }
@@ -2608,7 +2630,7 @@ impl App {
                                 painter.rect_filled(pill, CornerRadius::same(5), alt_bg);
                             }
                             let path = vfs::join(&p.path, &e.name);
-                            if e.is_dir && !dragging_here.contains(&e.name) {
+                            if e.is_dir && !dragging_here.contains(&path) {
                                 let t = DropTarget::Folder { side: idx, path: path.clone() };
                                 if app.drag.is_some() && app.drop_hover.as_ref() == Some(&t) {
                                     painter.rect_stroke(pill, CornerRadius::same(5), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
@@ -2621,26 +2643,34 @@ impl App {
                             let strong = selected && is_active;
                             let txt = if strong { pal.sel_active_text } else { pal.text };
                             let dim = if strong { pal.sel_active_dim } else { pal.text_dim };
-                            let ic = Pos2::new(rect.left() + 30.0, rect.center().y);
+                            let indent = if folding { e.depth() as f32 * 16.0 } else { 0.0 };
+                            let tri = Rect::from_center_size(Pos2::new(rect.left() + 20.0 + indent, rect.center().y), Vec2::new(16.0, ROW_H));
+                            if folding && e.foldable() {
+                                let open = p.expanded.contains(&e.name);
+                                let hot = resp.hovered() && ui.input(|inp| inp.pointer.hover_pos()).is_some_and(|h| tri.contains(h));
+                                chevron(painter, tri.center(), open, if hot { txt } else { dim });
+                            }
+                            let ic = Pos2::new(rect.left() + 30.0 + fold_w + indent, rect.center().y);
                             if e.is_dir {
                                 paint_folder(painter, ic, strong);
                             } else {
-                                paint_entry_file_icon(painter, tex, ic, 16.0, &e.name);
+                                paint_entry_file_icon(painter, tex, ic, 16.0, e.leaf());
                             }
                             if e.link {
                                 paint_link_badge(painter, ic + Vec2::new(-5.0, 5.0), 1.0);
                             }
-                            let layout = columns_for(rect, &visible_cols, &app.settings);
+                            let mut layout = columns_for(rect, &visible_cols, &app.settings);
+                            layout.name = layout.name.with_min_x((layout.name.left() + fold_w + indent).min(layout.name.right()));
                             let f = FontId::proportional(13.0);
                             let name_color = if e.hidden() { txt.gamma_multiply(0.55) } else { txt };
-                            let name_w = ui.fonts_mut(|fo| fo.layout_no_wrap(e.name.clone(), f.clone(), name_color).size().x);
+                            let name_w = ui.fonts_mut(|fo| fo.layout_no_wrap(e.leaf().to_string(), f.clone(), name_color).size().x);
                             let renaming = inline
                                 .as_ref()
                                 .map(|ed| matches!(&ed.kind, InlineKind::Rename { old, .. } if old == &e.name))
                                 .unwrap_or(false);
                             if !renaming {
                                 let name_clip = if e.tags.is_empty() { layout.name } else { layout.name.with_max_x(layout.name.right() - 6.0 * e.tags.len().min(4) as f32 - 6.0) };
-                                painter.with_clip_rect(name_clip).text(Pos2::new(layout.name.left(), layout.name.center().y), Align2::LEFT_CENTER, &e.name, f.clone(), name_color);
+                                painter.with_clip_rect(name_clip).text(Pos2::new(layout.name.left(), layout.name.center().y), Align2::LEFT_CENTER, e.leaf(), f.clone(), name_color);
                                 if !e.tags.is_empty() {
                                     let tx = (layout.name.left() + name_w + 8.0).min(name_clip.right() + 6.0);
                                     paint_tags(painter, tx, layout.name.center().y, &e.tags);
@@ -2671,7 +2701,7 @@ impl App {
                                         let ext = if e.is_dir {
                                             "--".to_string()
                                         } else {
-                                            e.name.rsplit_once('.').map(|(_, x)| x.to_lowercase()).filter(|x| !x.is_empty()).unwrap_or_else(|| "--".into())
+                                            e.leaf().rsplit_once('.').map(|(_, x)| x.to_lowercase()).filter(|x| !x.is_empty()).unwrap_or_else(|| "--".into())
                                         };
                                         painter.with_clip_rect(*r).text(Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, ext, f.clone(), dim);
                                     }
@@ -2692,7 +2722,10 @@ impl App {
                                         cmds.push(Cmd::StartMarquee(Pos2::new(origin.x, origin.y - list_rect.top() + prev_off)));
                                     }
                                 }
-                                if resp.double_clicked() {
+                                let on_tri = folding && e.foldable() && ui.input(|inp| inp.pointer.interact_pos()).is_some_and(|pos| tri.contains(pos));
+                                if on_tri && (resp.clicked() || resp.double_clicked()) {
+                                    cmds.push(Cmd::Fold(e.name.clone()));
+                                } else if resp.double_clicked() {
                                     cmds.push(Cmd::Click(i, ui.input(|inp| inp.modifiers), true));
                                 } else if resp.clicked() {
                                     let mods = ui.input(|inp| inp.modifiers);
@@ -4075,6 +4108,126 @@ mod tests {
             frame(ctx, app, vec![]);
         }
         done(app)
+    }
+
+    #[test]
+    fn fold_folders_in_list_view() {
+        use crate::app::{local_conn, Dest};
+        use crate::jobs::{Item, Kind};
+        let (ctx, mut app) = test_app();
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let t = home.join("fold");
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("sub/deeper")).unwrap();
+        std::fs::write(t.join("sub/inner.txt"), "i").unwrap();
+        std::fs::write(t.join("sub/deeper/x.txt"), "x").unwrap();
+        std::fs::write(t.join("top.txt"), "t").unwrap();
+        let s = |p: PathBuf| p.to_string_lossy().to_string();
+        let key = |k: egui::Key| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let shown = |a: &App| a.panes[0].visible(true, "").into_iter().map(|i| a.panes[0].entries[i].name.clone()).collect::<Vec<_>>();
+        app.settings.fold_folders = true;
+        app.settings.folders_first = true;
+        app.active = 0;
+        app.panes[0].view = ViewMode::List;
+        app.panes[0].group_by = GroupBy::None;
+        app.navigate(0, s(t.clone()), false, None);
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].path == s(t.clone()) && a.panes[0].entries.len() == 2), "folder not listed");
+
+        // ---- right arrow unfolds the folder under the cursor; its contents follow it
+        app.panes[0].select_only("sub");
+        frame(&ctx, &mut app, vec![key(egui::Key::ArrowRight)]);
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].entries.iter().any(|e| e.name == "sub/inner.txt")), "sub didn't unfold");
+        assert_eq!(shown(&app), vec!["sub", "sub/deeper", "sub/inner.txt", "top.txt"]);
+        app.panes[0].select_only("sub/inner.txt");
+        let items = app.panes[0].target_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, s(t.join("sub/inner.txt")));
+        assert_eq!(items[0].name, "inner.txt");
+
+        // ---- a second level
+        app.panes[0].select_only("sub/deeper");
+        frame(&ctx, &mut app, vec![key(egui::Key::ArrowRight)]);
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].entries.iter().any(|e| e.name == "sub/deeper/x.txt")), "deeper didn't unfold");
+        assert_eq!(shown(&app), vec!["sub", "sub/deeper", "sub/deeper/x.txt", "sub/inner.txt", "top.txt"]);
+        // the filter keeps the folders holding a match
+        let filtered: Vec<String> = app.panes[0].visible(true, "x.t").into_iter().map(|i| app.panes[0].entries[i].name.clone()).collect();
+        assert_eq!(filtered, vec!["sub", "sub/deeper", "sub/deeper/x.txt"]);
+
+        // ---- a folder and something inside it, both selected: the folder alone is acted on
+        app.panes[0].selected = ["sub".to_string(), "sub/inner.txt".to_string(), "top.txt".to_string()].into_iter().collect();
+        let paths: Vec<String> = app.panes[0].selected_items().into_iter().map(|i| i.path).collect();
+        assert_eq!(paths, vec![s(t.join("sub")), s(t.join("top.txt"))]);
+        // re-sorting keeps the cursor on the same entry
+        app.panes[0].select_only("sub/inner.txt");
+        app.panes[0].asc = false;
+        app.panes[0].sort_entries(true);
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor.unwrap()].name, "sub/inner.txt");
+        app.panes[0].asc = true;
+        app.panes[0].sort_entries(true);
+        // two items of one name from different folders don't go into one folder together
+        std::fs::write(t.join("sub/deeper/top.txt"), "d").unwrap();
+        let twins = vec![
+            Item { path: s(t.join("top.txt")), name: "top.txt".into(), is_dir: false, size: None, modified: None, to_name: None },
+            Item { path: s(t.join("sub/deeper/top.txt")), name: "top.txt".into(), is_dir: false, size: None, modified: None, to_name: None },
+        ];
+        let jobs_before = app.jobs.len();
+        let dest = Dest { conn: local_conn(), dir: s(t.join("sub")), title: "sub".into(), local: true };
+        app.transfer_items(Kind::Move, local_conn(), String::new(), true, twins, dest, None);
+        assert_eq!(app.jobs.len(), jobs_before, "a clashing move started");
+        assert!(matches!(&app.dialog, Some(Dialog::Message(m)) if m.contains("top.txt")));
+        app.dialog = None;
+        std::fs::remove_file(t.join("sub/deeper/top.txt")).unwrap();
+
+        // Select All with a filter leaves out folders shown only for a match inside them
+        let all: Vec<String> = app.panes[0].selectable(true, "x.t").into_iter().map(|i| app.panes[0].entries[i].name.clone()).collect();
+        assert_eq!(all, vec!["sub/deeper/x.txt"]);
+        // names that differ only in case clash too (the Mac's disks ignore case)
+        let cased = vec![
+            Item { path: s(t.join("top.txt")), name: "top.txt".into(), is_dir: false, size: None, modified: None, to_name: None },
+            Item { path: s(t.join("sub/deeper/Top.txt")), name: "Top.txt".into(), is_dir: false, size: None, modified: None, to_name: None },
+        ];
+        let dest = Dest { conn: local_conn(), dir: s(t.join("sub")), title: "sub".into(), local: true };
+        app.transfer_items(Kind::Move, local_conn(), String::new(), true, cased, dest, None);
+        assert_eq!(app.jobs.len(), jobs_before, "a case-clashing move started");
+        app.dialog = None;
+
+        // ---- a refresh keeps folders unfolded and lists them again
+        std::fs::write(t.join("sub/new.txt"), "n").unwrap();
+        app.refresh(0);
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].entries.iter().any(|e| e.name == "sub/new.txt")), "unfolded folder not listed again");
+        assert!(app.panes[0].entries.iter().any(|e| e.name == "sub/deeper/x.txt"));
+
+        // ---- renaming inside an unfolded folder renames there, and selects the result
+        app.inline_edit = None;
+        app.panes[0].select_only("sub/inner.txt");
+        app.start_rename(0);
+        match &app.inline_edit {
+            Some(InlineEdit { kind: InlineKind::Rename { old, .. }, text, .. }) => {
+                assert_eq!(old, "sub/inner.txt");
+                assert_eq!(text, "inner.txt");
+            }
+            _ => panic!("no inline rename"),
+        }
+        app.inline_edit.as_mut().unwrap().text = "renamed.txt".into();
+        app.commit_inline_edit();
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].selected.contains("sub/renamed.txt")), "renamed item not selected");
+        assert!(t.join("sub/renamed.txt").exists() && !t.join("sub/inner.txt").exists() && !t.join("renamed.txt").exists());
+
+        // ---- left arrow goes to the enclosing folder, then folds it
+        app.panes[0].select_only("sub/deeper/x.txt");
+        frame(&ctx, &mut app, vec![key(egui::Key::ArrowLeft)]);
+        assert!(app.panes[0].selected.contains("sub/deeper"));
+        frame(&ctx, &mut app, vec![key(egui::Key::ArrowLeft)]);
+        assert!(!app.panes[0].expanded.contains("sub/deeper"));
+        assert!(!app.panes[0].entries.iter().any(|e| e.name.starts_with("sub/deeper/")));
+        assert!(app.panes[0].expanded.contains("sub"));
+
+        // ---- another view (or the setting off) folds everything
+        app.panes[0].view = ViewMode::Icons;
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.panes[0].expanded.is_empty());
+        assert_eq!(shown(&app), vec!["sub", "top.txt"]);
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub enum Msg {
     },
     /// A folder listed for the column view.
     ColListed { uid: u64, path: String, result: Res<Vec<Entry>> },
+    /// An unfolded folder listed for the list view; `rel` is relative to the pane's folder.
+    SubListed { uid: u64, seq: u64, token: u64, rel: String, result: Res<Vec<Entry>>, quiet: bool },
     Connected {
         uid: u64,
         result: Res<(Box<dyn Vfs>, String)>,
@@ -55,7 +57,7 @@ impl Item {
     pub fn from_entry(dir: &str, e: &Entry) -> Self {
         Item {
             path: join(dir, &e.name),
-            name: e.name.clone(),
+            name: e.leaf().to_string(),
             is_dir: e.is_dir,
             size: e.size,
             modified: e.modified,

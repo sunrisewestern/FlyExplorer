@@ -455,12 +455,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let resp_frame = preview_frame.show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        // Fixed Back / Forward preview capsule
-                        crate::ui::capsule_glass(ui, 2, 28.0, true, |ui| {
-                            for ic in [crate::ui::Ic::Back, crate::ui::Ic::Forward] {
+                        // Fixed Back / Forward / Up preview capsule
+                        crate::ui::capsule_glass(ui, 3, 28.0, true, |ui| {
+                            for ic in [crate::ui::Ic::Back, crate::ui::Ic::Forward, crate::ui::Ic::Up] {
                                 let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 30.0), Sense::hover());
                                 crate::ui::paint_ic(ui.painter(), r.center(), ic, pal.text_dim);
-                                resp.on_hover_text("Back / Forward (always shown)");
+                                resp.on_hover_text("Back / Forward / Enclosing Folder (always shown)");
                             }
                         });
                         ui.label(egui::RichText::new("Documents").size(13.5).color(pal.text));
@@ -994,9 +994,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 ui.end_row();
                                 ui.label("Size");
                                 if info.is_dir {
-                                    let known = sizes.as_ref().and_then(|(dir, s, busy)| {
-                                        (vfs::parent(path).as_deref() == Some(dir.as_str())).then(|| (s.get(&name).copied(), busy.contains(&name)))
-                                    });
+                                    // sizes are kept by the name in the listing (relative inside an unfolded folder)
+                                    let key = sizes.as_ref().and_then(|(dir, _, _)| path.strip_prefix(&vfs::join(dir, "")).filter(|r| !r.is_empty()).map(|r| r.to_string()));
+                                    let known = sizes.as_ref().zip(key.as_ref()).map(|((_, s, busy), k)| (s.get(k).copied(), busy.contains(k)));
                                     match known {
                                         Some((Some(n), _)) => {
                                             ui.label(format!("{} ({n} bytes)", human_size(n)));
@@ -1006,7 +1006,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                         }
                                         Some((None, false)) => {
                                             if ui.small_button("Calculate").clicked() {
-                                                calc = Some(name.clone());
+                                                calc = key.clone();
                                             }
                                         }
                                         None => {
@@ -1319,7 +1319,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = false;
             }
         }
-        Dialog::MultiRename { rules, items, others } => {
+        Dialog::MultiRename { rules, items, others, sub } => {
             let mut go = false;
             let rows = crate::rename::preview(rules, items, others);
             let bad = rows.iter().filter(|r| r.problem.is_some()).count();
@@ -1419,7 +1419,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = false;
             }
             if go {
-                let steps = crate::rename::steps(&rows);
+                let mut steps = crate::rename::steps(&rows);
+                if !sub.is_empty() {
+                    // the items sit in an unfolded folder
+                    for (from, to) in &mut steps {
+                        *from = format!("{sub}/{from}");
+                        *to = format!("{sub}/{to}");
+                    }
+                }
                 app.rename_batch(a, steps, &format!("Multi-Rename of {changed} items"));
                 keep = false;
             }
@@ -1508,6 +1515,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.checkbox(&mut app.settings.show_hidden, "Show hidden files");
                     if ui.checkbox(&mut app.settings.folders_first, "Keep folders on top when sorting").changed() {
                         app.resort_all();
+                    }
+                    if ui.checkbox(&mut app.settings.fold_folders, "Fold and unfold folders in List view (disclosure triangles)").changed() && !app.settings.fold_folders {
+                        for p in app.panes.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+                            p.fold_all();
+                        }
                     }
                     ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
                     ui.checkbox(&mut app.settings.reopen_last_tabs, "Reopen tabs from last session on launch");

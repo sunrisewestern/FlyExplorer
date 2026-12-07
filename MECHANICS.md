@@ -91,7 +91,9 @@ sets itself wins.
   Settings → Shortcuts (kept in `settings.json` under `shortcuts`).
 - Back and forward: ⌘[ ⌘], the mouse's back/forward buttons (buttons 4 and 5, read from macOS
   itself, for the pane under the pointer; one step per press), and a two-finger sideways swipe
-  on the trackpad (right = back, as in Finder).
+  on the trackpad (right = back, as in Finder). Up (the enclosing folder, ⌘↑) always sits
+  beside them in the toolbar (rebuild choice); unlike Back it goes to the folder one level up,
+  whatever the history, and selects the folder it came out of.
 - The toolbar's buttons can be chosen and ordered (View → Customize Toolbar…, or right-click
   the toolbar), kept in `settings.json` under `toolbar`; "space" starts a new group. A window
   too narrow for all of them leaves out the first groups. Mirror shows a mirrored triangle;
@@ -131,6 +133,15 @@ sets itself wins.
   (or anywhere over the other pane, an empty one too) to move there; pinned tabs stay in front.
 - Views: list (columns, sortable), icons (a grid, file type on the icon) and columns (one
   column per folder level down to the current folder, the last one listing it).
+- Folding (rebuild choice, on by default; Settings → General → "Fold and unfold folders in
+  List view"): in an ungrouped List view each folder has a disclosure triangle. Clicking it,
+  or → on the folder, unfolds it in place: its contents follow it, indented one step per
+  level, sorted like the rest. ← folds it, or from inside it goes to the folder holding it.
+  Folding a folder folds everything inside it. Items inside unfolded folders select, open,
+  drag, copy, move, rename, duplicate, tag and go to the Trash like any other; Multi-Rename
+  takes items from one folder at a time. A refresh keeps folders unfolded and lists them
+  again. Going to another folder, grouping, Icons or Columns view, or turning the setting
+  off folds everything. The filter keeps a folder shown while anything inside it matches.
 - Mirror (was “Sync Browsing”): when the active pane goes into a folder, the other pane goes into the folder
   with the same path relative to where both started; if it doesn't exist there the other
   pane stays put (rebuild rule, **estimated**).

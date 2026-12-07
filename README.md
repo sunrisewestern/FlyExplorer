@@ -31,6 +31,8 @@
 
 - **Views, Sorting, Columns & File Icons**
   - **List**, **Icon**, and **Column** view modes.
+  - Fold and unfold folders in place in List view with disclosure triangles (or `→` / `←`), indented by level.
+  - An always-visible **Up** button (`⌘↑`) beside Back and Forward goes to the enclosing folder.
   - Customizable List columns: *Date Modified*, *Date Created*, *Size*, *Kind*, *Permissions*, *Tags*, and *Extension*.
   - Natural name sorting, configurable grouping (*Kind*, *Date Modified*, *Size*, *Name*, *Tags*), and **Keep folders on top**.
   - File-type icons derived from [`vscode-icons`](https://github.com/vscode-icons/vscode-icons) (`assets/THIRD_PARTY_LICENSES.md`).

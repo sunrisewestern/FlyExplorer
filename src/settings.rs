@@ -188,6 +188,8 @@ pub struct Settings {
     pub reopen_last_tabs: bool,
     /// Keep folders above files when sorting.
     pub folders_first: bool,
+    /// List view: folders get a disclosure triangle that unfolds them in place.
+    pub fold_folders: bool,
     /// Default grouping for newly opened tabs.
     pub default_group_by: GroupBy,
     /// Color theme.
@@ -215,7 +217,8 @@ pub fn normalize_toolbar(items: &mut Vec<String>) {
             if !out.is_empty() && out.last().map(|s: &String| s.as_str()) != Some("space") {
                 out.push(id);
             }
-        } else {
+        } else if id != "up" {
+            // "up" (Enclosing Folder) now always sits beside Back and Forward
             out.push(id);
         }
     }
@@ -251,6 +254,7 @@ impl Default for Settings {
             liquid_glass: true,
             reopen_last_tabs: true,
             folders_first: true,
+            fold_folders: true,
             default_group_by: GroupBy::None,
             theme: crate::theme::ThemeId::FinderLight,
             thumbnails: true,

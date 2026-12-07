@@ -22,7 +22,28 @@ pub struct Entry {
 
 impl Entry {
     pub fn hidden(&self) -> bool {
-        self.name.starts_with('.')
+        self.leaf().starts_with('.')
+    }
+
+    /// The entry's own name. In a List view with unfolded folders, `name` is the path
+    /// relative to the pane's folder ("sub/file.txt"); for everything else it is just the name.
+    pub fn leaf(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or(&self.name)
+    }
+
+    /// Relative path of the unfolded folder this entry sits in ("" for the pane's own folder).
+    pub fn parent_rel(&self) -> &str {
+        self.name.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
+    }
+
+    /// A folder that unfolds in List view (app bundles open like files instead).
+    pub fn foldable(&self) -> bool {
+        self.is_dir && !self.name.ends_with(".app")
+    }
+
+    /// How many unfolded folders deep the entry sits (0 for the pane's own folder).
+    pub fn depth(&self) -> usize {
+        self.name.matches('/').count()
     }
 }
 

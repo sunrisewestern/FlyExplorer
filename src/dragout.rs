@@ -104,14 +104,17 @@ impl Prep {
             let dir = root.join(format!("{}-{stamp}", std::process::id()));
             let res = (|| -> Res<Vec<(PathBuf, bool)>> {
                 let mut out = Vec::new();
-                for (path, name, is_dir) in &items {
+                let mut used = std::collections::HashSet::new();
+                for (k, (path, name, is_dir)) in items.iter().enumerate() {
                     // mounted shares are already on this Mac
                     if let Some(p) = lock(&conn).local_path(path) {
                         out.push((p, *is_dir));
                         continue;
                     }
-                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                    let to = dir.join(name);
+                    // two items of one name (from unfolded folders) each get a folder of their own
+                    let at = if used.insert(name.to_lowercase()) { dir.clone() } else { dir.join(k.to_string()) };
+                    std::fs::create_dir_all(&at).map_err(|e| e.to_string())?;
+                    let to = at.join(name);
                     fetch(&conn, path, *is_dir, &to, &done, &cancel)?;
                     out.push((to, *is_dir));
                 }
