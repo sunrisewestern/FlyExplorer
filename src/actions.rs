@@ -18,6 +18,8 @@ pub enum Action {
     // file
     NewFolder,
     NewFile,
+    SaveAsTemplate,
+    OpenTemplatesFolder,
     Open,
     OpenInNewTab,
     QuickLook,
@@ -91,7 +93,7 @@ const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers { alt: false, ctrl: false, shift: true, mac_cmd: false, command: false };
 
 impl Action {
-    pub const ALL: [Action; 68] = [
+    pub const ALL: [Action; 70] = [
         Action::NewWindow,
         Action::CloseWindow,
         Action::NewTab,
@@ -103,6 +105,8 @@ impl Action {
         Action::PrevTab,
         Action::NewFolder,
         Action::NewFile,
+        Action::SaveAsTemplate,
+        Action::OpenTemplatesFolder,
         Action::Open,
         Action::OpenInNewTab,
         Action::QuickLook,
@@ -176,6 +180,8 @@ impl Action {
             PrevTab => "Previous Tab",
             NewFolder => "New Folder…",
             NewFile => "New File…",
+            SaveAsTemplate => "Save as Template",
+            OpenTemplatesFolder => "Open Templates Folder",
             Open => "Open",
             OpenInNewTab => "Open in New Tab",
             QuickLook => "Quick Look",
@@ -299,7 +305,7 @@ impl Action {
             AddToFavorites => &[(CMD_CTRL, Key::T)],
             SaveWorkspace => &[(CMD_ALT, Key::W)],
             Settings => &[(CMD, Key::Comma)],
-            CloseWindow | PinTab | MakeSymlink | AutoSizes | KeepFoldersFirst | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar => &[],
+            CloseWindow | PinTab | MakeSymlink | SaveAsTemplate | OpenTemplatesFolder | AutoSizes | KeepFoldersFirst | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar => &[],
         }
     }
 

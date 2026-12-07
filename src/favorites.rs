@@ -259,7 +259,8 @@ const SERVICE: &str = "FlyExplorer connection";
 /// Keychain service used before the app was renamed from Duo Files.
 const LEGACY_SERVICE: &str = "Duo Files connection";
 
-fn store_dir() -> PathBuf {
+/// The app's own folder in Application Support.
+pub fn store_dir() -> PathBuf {
     let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
     let dir = base.join("FlyExplorer");
     // First run after the rename from Duo Files: copy the old favorites and known hosts over.

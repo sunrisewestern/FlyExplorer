@@ -683,6 +683,8 @@ pub struct InlineEdit {
     pub kind: InlineKind,
     pub text: String,
     pub init: bool,
+    /// New File from a template: the file to copy (None: an empty file).
+    pub template: Option<PathBuf>,
 }
 
 pub fn unique_new_name(entries: &[Entry], base: &str, ext: Option<&str>) -> String {
@@ -784,6 +786,8 @@ pub struct App {
     pub devices: Vec<(String, String)>,
     devices_at: Option<Instant>,
     pub apps_cache: HashMap<String, Vec<crate::mac::AppInfo>>,
+    /// The files in the Templates folder (File ▸ New Document).
+    pub templates: crate::templates::Watch,
     ql: Option<std::process::Child>,
     pub ctx: egui::Context,
     pub screenshot: Option<PathBuf>,
@@ -934,6 +938,7 @@ impl App {
             devices: Vec::new(),
             devices_at: None,
             apps_cache: HashMap::new(),
+            templates: crate::templates::Watch::new(crate::templates::dir()),
             ql: None,
             ctx,
             screenshot,
@@ -2344,6 +2349,8 @@ impl App {
     }
 
     fn on_job_done(&mut self, id: u64, result: Res<()>, output: Output) {
+        // Save as Template (or its undo) may have changed the Templates folder
+        self.templates.invalidate();
         let Some(pos) = self.jobs.iter().position(|j| j.id == id) else { return };
         let ok = result.is_ok();
         let stopped = self.jobs[pos].cancel.load(Ordering::Relaxed);
@@ -2779,6 +2786,7 @@ impl App {
                 kind: InlineKind::Rename { old, is_dir: item.is_dir },
                 text: item.name.clone(),
                 init: true,
+                template: None,
             });
         } else if items.len() > 1 {
             self.open_multi_rename(side);
@@ -2802,6 +2810,29 @@ impl App {
             kind,
             text,
             init: true,
+            template: None,
+        });
+    }
+
+    /// New File from a template file: the name field opens with a free "untitled" name that
+    /// has the template's extension.
+    pub fn start_inline_template(&mut self, side: usize, template: PathBuf) {
+        let p = &self.panes[side];
+        if p.blank {
+            return;
+        }
+        let file_name = template.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let ext = crate::templates::split_name(&file_name).1;
+        let text = unique_new_name(&p.entries, "untitled", ext.as_deref());
+        self.active = side;
+        self.pending_rename = None;
+        self.inline_edit = Some(InlineEdit {
+            side,
+            dir: p.path.clone(),
+            kind: InlineKind::NewFile,
+            text,
+            init: true,
+            template: Some(template),
         });
     }
 
@@ -2841,7 +2872,10 @@ impl App {
                     self.show_dialog(Dialog::Message(format!("“{name}” already exists in this folder.")));
                     return;
                 }
-                self.new_file(edit.side, name);
+                match edit.template {
+                    Some(template) => self.new_from_template(edit.side, name, template),
+                    None => self.new_file(edit.side, name),
+                }
             }
         }
     }
@@ -3053,8 +3087,53 @@ impl App {
         let p = &self.panes[side];
         let path = vfs::join(&p.path, &name);
         let (conn, uid) = (p.conn.clone(), p.uid);
-        let undo = vec![Op::RemoveTree { conn: conn.clone(), path: path.clone(), is_dir: false }];
+        let undo = vec![Self::undo_new_file(p, &conn, &path)];
         self.run_ops(&format!("New File “{name}”"), vec![Op::CreateFile { conn, path }], undo, Some((uid, name)));
+    }
+
+    /// Undoing a new file: to the Trash on this Mac (it may have been edited since), deleted
+    /// on servers.
+    fn undo_new_file(p: &Pane, conn: &Conn, path: &str) -> Op {
+        if p.is_remote() {
+            Op::RemoveTree { conn: conn.clone(), path: path.to_string(), is_dir: false }
+        } else {
+            Op::Trash { conn: conn.clone(), path: path.to_string() }
+        }
+    }
+
+    pub fn new_from_template(&mut self, side: usize, name: String, template: PathBuf) {
+        let p = &self.panes[side];
+        let path = vfs::join(&p.path, &name);
+        let (conn, uid) = (p.conn.clone(), p.uid);
+        let undo = vec![Self::undo_new_file(p, &conn, &path)];
+        let op = Op::CreateFromTemplate { conn, template, path };
+        self.run_ops(&format!("New File “{name}”"), vec![op], undo, Some((uid, name)));
+    }
+
+    /// Copies the chosen files into the Templates folder (a name already there asks first).
+    pub fn save_as_template(&mut self, side: usize) {
+        let p = &self.panes[side];
+        let items: Vec<Item> = p.target_items().into_iter().filter(|i| !i.is_dir).collect();
+        if items.is_empty() {
+            self.show_dialog(Dialog::Message("Only files can be templates: choose one or more files, not folders.".into()));
+            return;
+        }
+        let dir = self.templates.dir.clone();
+        // made with the blank Office files, as on first use, if it isn't there yet
+        if let Err(e) = crate::templates::seed(&dir) {
+            self.show_dialog(Dialog::Message(format!("The Templates folder couldn't be made: {e}")));
+            return;
+        }
+        let (conn, src_dir) = (p.conn.clone(), items_dir(&items, &p.path));
+        let dest = Dest { conn: local_conn(), dir: dir.to_string_lossy().to_string(), title: "Templates".into(), local: true };
+        self.start_transfer_to(Kind::Copy, conn, src_dir, items, dest, Policy::Ask);
+    }
+
+    pub fn open_templates_folder(&mut self, side: usize) {
+        let dir = self.templates.dir.clone();
+        let _ = crate::templates::seed(&dir);
+        self.templates.invalidate();
+        self.go_local(side, dir.to_string_lossy().to_string());
     }
 
     pub fn new_folder(&mut self, side: usize, name: String) {
@@ -3357,7 +3436,7 @@ impl App {
             // an empty panel: only what makes or finds a tab
             return matches!(
                 action,
-                NewWindow | CloseWindow | NewTab | ReopenTab | Connect | Settings | QuickOpen | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
+                NewWindow | CloseWindow | NewTab | ReopenTab | Connect | Settings | QuickOpen | OpenTemplatesFolder | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
             ) && match action {
                 ReopenTab => !self.closed.is_empty(),
                 Undo => !self.undo.is_empty(),
@@ -3376,6 +3455,7 @@ impl App {
             Open | QuickLook | Duplicate | MakeSymlink | Rename | MultiRename | MoveToTrash | DeleteNow | CopyPath | Cut | Copy => has,
             Paste => self.can_paste(),
             MakeAlias => has && local_like,
+            SaveAsTemplate => has && p.target_items().iter().any(|i| !i.is_dir),
             CopyToOther | MoveToOther => sel && other_open,
             SyncTo => other_open,
             Disconnect => p.is_remote(),
@@ -3428,6 +3508,14 @@ impl App {
             Action::ToggleSidebar => if self.settings.sidebar_hidden { "Show Sidebar".into() } else { "Hide Sidebar".into() },
             Action::Copy if n > 0 => what("Copy"),
             Action::Cut if n > 0 => what("Cut"),
+            Action::SaveAsTemplate => {
+                let files: Vec<Item> = p.target_items().into_iter().filter(|i| !i.is_dir).collect();
+                match files.len() {
+                    0 => "Save as Template".into(),
+                    1 => format!("Save “{}” as Template", files[0].name),
+                    k => format!("Save {k} Files as Templates"),
+                }
+            }
             Action::Paste => match &self.clip {
                 Some(c) if c.items.len() == 1 => format!("{} “{}”", if c.cut { "Move" } else { "Paste" }, c.items[0].name),
                 Some(c) => format!("{} {} Items", if c.cut { "Move" } else { "Paste" }, c.items.len()),
@@ -3495,6 +3583,8 @@ impl App {
             }
             NewFolder => self.start_inline_new(a, true),
             NewFile => self.start_inline_new(a, false),
+            SaveAsTemplate => self.save_as_template(a),
+            OpenTemplatesFolder => self.open_templates_folder(a),
             Open => {
                 let items = self.panes[a].target_items();
                 if items.len() == 1 {

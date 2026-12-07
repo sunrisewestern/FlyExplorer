@@ -517,6 +517,8 @@ enum Cmd {
     Act(Action),
     OpenWith(PathBuf),
     Tag(String),
+    /// New File from this template file.
+    Template(PathBuf),
     Click(usize, Modifiers, bool),
     RightClick(usize),
     /// A click in a column of the column view: go to `dir`, select `name`; open it on double click.
@@ -608,6 +610,9 @@ fn entry_menu(ui: &mut egui::Ui, app: &App, e: &Entry, local_like: bool, cmds: &
         act_button(ui, app, MakeAlias, cmds);
     }
     act_button(ui, app, MakeSymlink, cmds);
+    if !e.is_dir {
+        act_button(ui, app, SaveAsTemplate, cmds);
+    }
     ui.separator();
     act_button(ui, app, Cut, cmds);
     act_button(ui, app, Copy, cmds);
@@ -645,12 +650,31 @@ fn entry_menu(ui: &mut egui::Ui, app: &App, e: &Entry, local_like: bool, cmds: &
     act_button(ui, app, DeleteNow, cmds);
 }
 
+/// New Document ▸ one entry per file in the Templates folder, then Open Templates Folder.
+fn new_document_menu(ui: &mut egui::Ui, app: &App, cmds: &mut Vec<Cmd>) {
+    ui.menu_button("New Document", |ui| {
+        ui.set_min_width(200.0);
+        if app.templates.list.is_empty() {
+            ui.label(egui::RichText::new("No Templates").color(crate::theme::palette().text_dim));
+        }
+        for t in &app.templates.list {
+            if ui.button(&t.label).clicked() {
+                cmds.push(Cmd::Template(t.path.clone()));
+                ui.close();
+            }
+        }
+        ui.separator();
+        act_button(ui, app, Action::OpenTemplatesFolder, cmds);
+    });
+}
+
 fn background_menu(ui: &mut egui::Ui, app: &App, idx: usize, cmds: &mut Vec<Cmd>) {
     ui.set_min_width(220.0);
     use Action::*;
     for a in [NewFolder, NewFile] {
         act_button(ui, app, a, cmds);
     }
+    new_document_menu(ui, app, cmds);
     ui.separator();
     act_button(ui, app, Paste, cmds);
     ui.separator();
@@ -1489,6 +1513,7 @@ impl App {
                     let a = self.active;
                     self.toggle_tag(a, &t);
                 }
+                Cmd::Template(path) => self.start_inline_template(idx, path),
                 Cmd::NeedApps(name) => {
                     let _ = self.apps_for(idx, &name);
                 }
@@ -3657,6 +3682,10 @@ impl App {
                     self.open_workspace(&w);
                 }
             }
+            MenuCmd::Template(path) => {
+                let a = self.active;
+                self.start_inline_template(a, path);
+            }
             MenuCmd::DeleteWorkspace(i) => {
                 if i < self.workspaces.len() {
                     self.workspaces.remove(i);
@@ -3917,6 +3946,8 @@ impl App {
     /// One frame of the whole window.
     pub fn frame_ui(&mut self, ui: &mut egui::Ui) {
         crate::theme::set_active(self.settings.theme);
+        let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(false));
+        self.templates.refresh(focused);
         let ctx = ui.ctx().clone();
         let vp = ctx.input(|i| i.viewport().clone());
         let minimized = vp.minimized.unwrap_or(false);
@@ -4108,6 +4139,76 @@ mod tests {
             frame(ctx, app, vec![]);
         }
         done(app)
+    }
+
+    #[test]
+    fn new_document_from_templates() {
+        let (ctx, mut app) = test_app();
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let t = home.join("from-templates");
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("a folder")).unwrap();
+        std::fs::write(t.join("report.txt"), "quarterly").unwrap();
+        let s = |p: PathBuf| p.to_string_lossy().to_string();
+        let listed = |a: &App, name: &str| a.panes[0].entries.iter().any(|e| e.name == name);
+
+        // ---- the Templates folder starts with blank Office files
+        let dir = app.templates.dir.clone();
+        assert!(dir.starts_with(&home), "templates outside the test home: {dir:?}");
+        let offered = |a: &App, want: &str| a.templates.list.iter().any(|x| x.label == want);
+        let built_in = ["Excel Workbook", "PowerPoint Presentation", "Word Document"];
+        assert!(wait(&ctx, &mut app, |a| built_in.iter().all(|w| offered(a, w))), "blank Office templates not offered");
+
+        // ---- a file put there is offered
+        std::fs::write(dir.join("Letterhead.docx"), "letterhead").unwrap();
+        app.templates.invalidate();
+        assert!(wait(&ctx, &mut app, |a| offered(a, "Letterhead")), "Letterhead not offered");
+        let letterhead = dir.join("Letterhead.docx");
+
+        // ---- choosing it names an untitled file with its extension and copies it
+        app.active = 0;
+        app.navigate(0, s(t.clone()), false, None);
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].path == s(t.clone()) && a.panes[0].entries.len() == 2), "folder not listed");
+        app.start_inline_template(0, letterhead.clone());
+        assert_eq!(app.inline_edit.as_ref().map(|e| e.text.as_str()), Some("untitled.docx"));
+        app.commit_inline_edit();
+        assert!(wait(&ctx, &mut app, |a| listed(a, "untitled.docx")), "untitled.docx not made");
+        let copied = |file: &str, want: &[u8]| std::fs::read(t.join(file)).map(|got| got == want).unwrap_or(false);
+        assert!(wait(&ctx, &mut app, |_| copied("untitled.docx", b"letterhead")), "untitled.docx has the wrong contents");
+
+        // ---- the next one gets a free name; a name already there is never written over
+        app.start_inline_template(0, letterhead.clone());
+        assert_eq!(app.inline_edit.as_ref().map(|e| e.text.as_str()), Some("untitled 2.docx"));
+        app.cancel_inline_edit();
+        std::fs::write(t.join("taken.docx"), "mine").unwrap();
+        app.new_from_template(0, "taken.docx".into(), letterhead.clone());
+        let idle = |a: &App| a.jobs.iter().all(|j| j.finished.is_some());
+        assert!(wait(&ctx, &mut app, |a| a.dialog.is_some() && idle(a)), "no error for a name already there");
+        assert_eq!(std::fs::read(t.join("taken.docx")).unwrap(), b"mine");
+        app.dialog = None;
+
+        // ---- a blank Word template copies as a real package
+        let word = app.templates.list.iter().position(|x| x.label == "Word Document").unwrap();
+        app.new_from_template(0, "Notes.docx".into(), app.templates.list[word].path.clone());
+        let package = |a: &App| idle(a) && std::fs::read(t.join("Notes.docx")).map(|b| b.starts_with(b"PK")).unwrap_or(false);
+        assert!(wait(&ctx, &mut app, package), "Notes.docx not made as a zip package");
+
+        // ---- Save as Template copies the chosen file in; folders can't be templates
+        app.refresh(0);
+        assert!(wait(&ctx, &mut app, |a| listed(a, "report.txt") && listed(a, "Notes.docx")), "folder not refreshed");
+        app.panes[0].select_only("a folder");
+        assert!(!app.enabled(Action::SaveAsTemplate));
+        app.panes[0].select_only("report.txt");
+        assert!(app.enabled(Action::SaveAsTemplate));
+        assert_eq!(app.menu_label(Action::SaveAsTemplate), "Save “report.txt” as Template");
+        app.fire(Action::SaveAsTemplate);
+        assert!(wait(&ctx, &mut app, |a| a.templates.list.iter().any(|x| x.label == "report")), "report not offered");
+        assert_eq!(std::fs::read(dir.join("report.txt")).unwrap(), b"quarterly");
+
+        // ---- Open Templates Folder shows it in the pane
+        app.fire(Action::OpenTemplatesFolder);
+        assert!(wait(&ctx, &mut app, |a| a.panes[a.active].path == s(dir.clone())), "templates folder not shown");
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

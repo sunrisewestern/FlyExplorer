@@ -18,6 +18,7 @@ mod sidebar;
 mod sshconfig;
 mod smb;
 mod sync;
+mod templates;
 mod theme;
 mod thumbs;
 mod ui;

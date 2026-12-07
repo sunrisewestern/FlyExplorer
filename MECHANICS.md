@@ -230,6 +230,17 @@ sets itself wins.
   from Launch Services), Open in Terminal (this Mac, mounted shares, or `ssh` into the folder
   on SFTP servers), Reveal in Finder, Invert Selection and Quick Select (select or deselect by
   pattern).
+- New Document (File menu, and a folder's right-click menu) lists every file in the Templates
+  folder, `~/Library/Application Support/FlyExplorer/Templates`, by name without its
+  extension (the whole name when two share one); hidden files and folders in it are left
+  out. Choosing one opens the name field with a free “untitled” name carrying the template's
+  extension (“untitled.docx”, then “untitled 2.docx”), then copies the template there: on
+  this Mac, mounted shares and servers alike, never over a file already there, and Undo
+  removes it. The folder is made with blank Word, Excel and PowerPoint files the first time
+  it is needed; after that it is the person's (deleted templates stay deleted). Files added
+  to it show up within a second. Save as Template (File menu, or right-click a file) copies
+  the chosen files into it (a name already there asks first); Open Templates Folder (at the
+  bottom of New Document) shows it in the pane. New File (⌥⌘N) still makes an empty file.
 - Text encoding per connection, for FTP and SFTP: UTF-8 (default), Japanese (Shift JIS,
   EUC-JP, ISO-2022-JP), Chinese (GBK, GB18030, Big5), Korean, Cyrillic (Windows-1251,
   KOI8-R, KOI8-U, ISO 8859-5, IBM866), Western, Central European, Greek, Turkish, Hebrew,
@@ -237,7 +248,7 @@ sets itself wins.
 
 ## Undo and Redo
 
-Undo (⌘Z) and Redo (⇧⌘Z) cover rename, multi-rename, new folder/file, duplicate, alias,
+Undo (⌘Z) and Redo (⇧⌘Z) cover rename, multi-rename, new folder/file (also from a template), duplicate, alias,
 symlink, tags, permissions/owner, copy, move and Move to Trash. Undoing a copy moves the
 copies to the Trash (on servers they are deleted); undoing a move moves the items back;
 undoing Move to Trash puts the items back where they were. A folder that was merged into a

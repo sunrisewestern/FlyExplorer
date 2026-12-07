@@ -84,6 +84,8 @@ pub enum Op {
     Mkdir { conn: Conn, path: String },
     RemoveEmptyDir { conn: Conn, path: String },
     CreateFile { conn: Conn, path: String },
+    /// A new file at `path` with the contents of `template` (a file on this Mac).
+    CreateFromTemplate { conn: Conn, template: std::path::PathBuf, path: String },
     /// Deletes a file or a whole folder for good.
     RemoveTree { conn: Conn, path: String, is_dir: bool },
     /// Moves an item to the Trash (places on this Mac only).
@@ -149,6 +151,7 @@ impl Op {
             | Op::Mkdir { conn, .. }
             | Op::RemoveEmptyDir { conn, .. }
             | Op::CreateFile { conn, .. }
+            | Op::CreateFromTemplate { conn, .. }
             | Op::RemoveTree { conn, .. }
             | Op::Trash { conn, .. }
             | Op::Symlink { conn, .. }
@@ -670,6 +673,39 @@ fn trash(run: &mut Run, conn: &Conn, items: &[Item], out: &mut Output) -> Res<()
     }
 }
 
+/// Copies a template to `path`, never over a file that is already there.
+fn create_from_template(conn: &Conn, template: &std::path::Path, path: &str) -> Res<()> {
+    let name = vfs::file_name(path);
+    if !template.is_file() {
+        return Err(format!("The template “{}” isn't in the Templates folder any more", template.display()));
+    }
+    let mut c = lock(conn);
+    if let Some(local) = c.local_path(path) {
+        let mut src = std::fs::File::open(template).map_err(|e| e.to_string())?;
+        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&local).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("“{name}” already exists in this folder"),
+            _ => format!("{name}: {e}"),
+        })?;
+        return match std::io::copy(&mut src, &mut dst) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                drop(dst);
+                let _ = std::fs::remove_file(&local);
+                Err(format!("{name}: {e}"))
+            }
+        };
+    }
+    let dir = vfs::parent(path).unwrap_or_else(|| "/".into());
+    // Uploads replace what is there, so the folder must be read first. Names differing only
+    // in letter case count as taken: many servers can't tell them apart.
+    let entries = c.list(&dir).map_err(|e| format!("{name}: the folder couldn't be read to check the name is free ({e})"))?;
+    let lower = name.to_lowercase();
+    if entries.iter().any(|e| e.leaf().to_lowercase() == lower) {
+        return Err(format!("“{name}” already exists in this folder"));
+    }
+    c.upload(template, path, &mut |_| {})
+}
+
 fn run_ops(run: &mut Run, ops: &[Op], out: &mut Output) -> Res<()> {
     let _ = run.tx.send(Msg::JobTotal { id: run.id, total: 0, files: ops.len() });
     for op in ops {
@@ -684,6 +720,10 @@ fn run_ops(run: &mut Run, ops: &[Op], out: &mut Output) -> Res<()> {
                 .remove_dir(path)
                 .map_err(|e| format!("{} isn't empty any more, so it was kept ({e})", vfs::file_name(path)))?,
             Op::CreateFile { conn, path } => lock(conn).create_file(path)?,
+            Op::CreateFromTemplate { conn, template, path } => {
+                run.say(0, &vfs::file_name(path));
+                create_from_template(conn, template, path)?
+            }
             Op::RemoveTree { conn, path, is_dir } => {
                 let mut steps = Vec::new();
                 plan_delete(conn, path, *is_dir, false, &mut steps)?;

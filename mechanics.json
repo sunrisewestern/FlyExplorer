@@ -68,6 +68,8 @@
     {"name": "custom shortcuts", "group": "controls", "value": "Settings > Shortcuts, stored in settings.json", "estimated": true},
     {"name": "path bar", "group": "look", "value": "under the tabs; folders in it take dropped files", "estimated": true},
     {"name": "tab dragging", "group": "browsing", "value": "reorder within a pane; drop on the other pane's tabs or body to move; pinned tabs stay first", "estimated": true},
-    {"name": "toolbar", "group": "look", "value": "customizable buttons in groups (settings.json 'toolbar'); default view, layout | new folder, info, trash, terminal, connect | hidden, mirror, sync", "estimated": true}
+    {"name": "toolbar", "group": "look", "value": "customizable buttons in groups (settings.json 'toolbar'); default view, layout | new folder, info, trash, terminal, connect | hidden, mirror, sync", "estimated": true},
+    {"name": "templates folder", "group": "files", "value": "~/Library/Application Support/FlyExplorer/Templates; every file in it is a New Document entry; starts with blank Word, Excel and PowerPoint files; Save as Template copies files into it", "estimated": true},
+    {"name": "new from template naming", "group": "files", "value": "'untitled.<template extension>', then 'untitled 2.<ext>' …", "estimated": true}
   ]
 }

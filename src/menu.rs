@@ -18,6 +18,8 @@ pub enum MenuCmd {
     Sidebar(usize, usize),
     Workspace(usize),
     DeleteWorkspace(usize),
+    /// New File from this template file.
+    Template(std::path::PathBuf),
     Sort(SortKey),
     Group(GroupBy),
     ToggleColumn(ListColumn),
@@ -46,6 +48,11 @@ pub struct NativeMenu {
     col_items: Vec<(ListColumn, CheckMenuItem)>,
     favorites: Submenu,
     workspaces: Submenu,
+    /// File ▸ New Document: the Templates folder's files, then Open Templates Folder.
+    new_doc: Submenu,
+    doc_fixed: Vec<MenuItem>,
+    /// The template behind each "t:i" item, as the menu was last built.
+    doc_paths: Vec<std::path::PathBuf>,
     /// Fixed items at the top of Favorites and Workspaces (kept when the lists are rebuilt).
     fav_fixed: Vec<MenuItem>,
     ws_fixed: Vec<MenuItem>,
@@ -173,7 +180,16 @@ impl NativeMenu {
             add(&file, a);
         }
         sep(&file);
-        for a in [NewFolder, NewFile, Open, OpenInNewTab, QuickLook, GetInfo, Permissions] {
+        for a in [NewFolder, NewFile] {
+            add(&file, a);
+        }
+        let new_doc = Submenu::new("New Document", true);
+        let n0 = items.borrow().len();
+        add(&new_doc, OpenTemplatesFolder);
+        let doc_fixed: Vec<MenuItem> = items.borrow()[n0..].iter().filter_map(|t| if let Entry::Plain(m) = &t.entry { Some(m.clone()) } else { None }).collect();
+        let _ = file.append(&new_doc);
+        add(&file, SaveAsTemplate);
+        for a in [Open, OpenInNewTab, QuickLook, GetInfo, Permissions] {
             add(&file, a);
         }
         sep(&file);
@@ -287,7 +303,7 @@ impl NativeMenu {
         menu.init_for_nsapp();
         window.set_as_windows_menu_for_nsapp();
         let items = items.into_inner();
-        let mut m = NativeMenu { _menu: menu, items, sort_items, group_items, col_items, favorites, workspaces, fav_fixed, ws_fixed, dyn_sig: String::new(), events: rx };
+        let mut m = NativeMenu { _menu: menu, items, sort_items, group_items, col_items, favorites, workspaces, new_doc, doc_fixed, doc_paths: Vec::new(), fav_fixed, ws_fixed, dyn_sig: String::new(), events: rx };
         m.sync(app, true);
         Some(m)
     }
@@ -303,6 +319,7 @@ impl NativeMenu {
                 ["s", g, i] => g.parse().ok().zip(i.parse().ok()).map(|(g, i)| MenuCmd::Sidebar(g, i)),
                 ["w", i] => i.parse().ok().map(MenuCmd::Workspace),
                 ["wd", i] => i.parse().ok().map(MenuCmd::DeleteWorkspace),
+                ["t", i] => i.parse::<usize>().ok().and_then(|i| self.doc_paths.get(i).cloned()).map(MenuCmd::Template),
                 ["sort", i] => i.parse::<usize>().ok().and_then(|k| SortKey::ALL.get(k).copied()).map(MenuCmd::Sort),
                 ["grp", i] => i.parse::<usize>().ok().and_then(|k| GroupBy::ALL.get(k).copied()).map(MenuCmd::Group),
                 ["col", i] => i.parse::<usize>().ok().and_then(|k| ListColumn::ALL.get(k).copied()).map(MenuCmd::ToggleColumn),
@@ -439,10 +456,29 @@ impl NativeMenu {
         for w in &app.workspaces {
             sig += &format!("w{}|", w.name);
         }
+        let can_make = app.enabled(Action::NewFile);
+        sig += &format!("new{can_make}|");
+        for t in &app.templates.list {
+            sig += &format!("t{}|", t.label);
+        }
         if sig == self.dyn_sig {
             return;
         }
         self.dyn_sig = sig;
+        for it in self.new_doc.items() {
+            remove(&self.new_doc, &it);
+        }
+        if app.templates.list.is_empty() {
+            let _ = self.new_doc.append(&MenuItem::new("No Templates", false, None));
+        }
+        self.doc_paths = app.templates.list.iter().map(|t| t.path.clone()).collect();
+        for (i, t) in app.templates.list.iter().enumerate() {
+            let _ = self.new_doc.append(&MenuItem::with_id(format!("t:{i}"), amp(&t.label), can_make, None));
+        }
+        let _ = self.new_doc.append(&PredefinedMenuItem::separator());
+        for it in &self.doc_fixed {
+            let _ = self.new_doc.append(it);
+        }
         for it in self.favorites.items() {
             remove(&self.favorites, &it);
         }
