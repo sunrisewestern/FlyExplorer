@@ -171,6 +171,15 @@ sets itself wins.
   before changing anything; that question waits until any open dialog is closed. If the
   destination folder (or, when merging, a folder inside it) can't be read, the job stops with
   that error and nothing in it is replaced.
+- Names spelled differently can be one name at the destination: on most disks on this Mac
+  and on SMB shares letter case doesn't count, and on this Mac's disks an accented letter
+  stored as one character or as a letter plus a mark is the same name. Such a name counts as
+  already there and follows the setting above: “Report.txt” going where “report.txt” is is
+  asked about, skipped, kept both (“Report 2.txt”) or replaced, and a folder “Sub” is merged
+  into the existing “sub”. On this Mac and mounted shares the disk itself decides; FTP, SFTP
+  and WebDAV servers are taken to tell case apart. Two items of one copy that would become
+  one name there (“Report.txt” and “report.txt” from a server that tells them apart) are
+  both kept: the later one gets a free name (“report 2.txt”).
 - A folder can't be copied or moved into itself or a folder inside it, and moving an item
   to the folder it is already in does nothing. This holds within one tab and also between
   two tabs connected separately to the same server and account (same host, port and user,
@@ -196,7 +205,10 @@ sets itself wins.
 - On this Mac and mounted shares, Delete moves items to the Trash (NSFileManager
   `trashItemAtURL`), with no question; it can be undone. Delete Now and deleting on
   servers (no Trash there) are permanent and ask first. Empty Trash asks first and goes
-  through Finder.
+  through Finder. Deleting (or replacing) a link to a folder on this Mac or a mounted share
+  deletes the link itself, never what is in the folder it points to, also when the link sits
+  inside a folder being deleted. Copying onto a link replaces the link itself: a folder is
+  never merged through a link, and a file never written through one.
 - Files dropped from Finder onto the window are copied into the pane under the pointer.
 - Opening a remote file downloads it to a temporary folder and opens it in its usual app.
 
@@ -228,8 +240,9 @@ sets itself wins.
 Undo (⌘Z) and Redo (⇧⌘Z) cover rename, multi-rename, new folder/file, duplicate, alias,
 symlink, tags, permissions/owner, copy, move and Move to Trash. Undoing a copy moves the
 copies to the Trash (on servers they are deleted); undoing a move moves the items back;
-undoing Move to Trash puts the items back where they were. Permanent deletes, Empty Trash
-and Sync can't be undone. The menu names the step (“Undo Rename of “a.txt””). Steps that
+undoing Move to Trash puts the items back where they were. A folder that was merged into a
+folder already there is left as it is by undo, so what was in it before isn't taken away.
+Permanent deletes, Empty Trash and Sync can't be undone. The menu names the step (“Undo Rename of “a.txt””). Steps that
 need a server are dropped when it is disconnected (rebuild rules, **estimated**).
 
 ## Not included in this version

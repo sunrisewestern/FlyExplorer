@@ -32,6 +32,7 @@
     {"name": "empty trash", "group": "controls", "value": "Shift+Cmd+Backspace, asks first, done by Finder", "estimated": true},
     {"name": "name clash choices", "group": "transfers", "value": "Ask, Replace, Skip, Keep Both, Replace if Newer", "source": "ConflictPolicy picker in TransfersView 0x1002adbf8; choice names estimated"},
     {"name": "name clash default", "group": "transfers", "value": "Ask", "estimated": true},
+    {"name": "name clash letter case", "group": "transfers", "value": "names differing only in case (or in how accents are stored) clash where the destination takes them for one: on this Mac and mounted shares the disk decides, SMB ignores case, FTP/SFTP/WebDAV tell case apart; two items of one copy that would share a name: the later gets a free name", "estimated": true},
     {"name": "keep both naming", "group": "transfers", "value": "'name 2.ext', then 3, 4 …", "estimated": true},
     {"name": "duplicate naming", "group": "files", "value": "'name copy.ext', then 'name copy 2.ext'", "estimated": true},
     {"name": "retry failed transfers", "group": "transfers", "value": true, "source": "transfersRetryEnabled setting; default estimated"},

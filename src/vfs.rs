@@ -89,6 +89,12 @@ pub trait Vfs: Send {
     fn is_remote(&self) -> bool {
         true
     }
+    /// Whether names in folder `dir` ignore letter case, so that “Report.txt” and
+    /// “report.txt” are one file there (most disks on this Mac, SMB shares). Asks the disk
+    /// for places on this Mac and mounted shares; other servers are taken to tell case apart.
+    fn ignores_case(&mut self, dir: &str) -> bool {
+        self.local_path(dir).is_some_and(|p| local_ignores_case(&p))
+    }
     /// Which server and account this connection reaches ("user@host:port"), so that two
     /// connections to the same one (two tabs, the same favorite twice) count as the same
     /// place. None on this Mac.
@@ -155,6 +161,22 @@ pub trait Vfs: Send {
         let _ = std::fs::remove_file(&tmp);
         r
     }
+}
+
+/// Whether the disk holding `dir` ignores letter case in names. When it can't be told
+/// (the folder is gone, the disk doesn't say), the answer is yes: taking two names for
+/// one only means being asked about it, the other way round a file could be written over.
+pub fn local_ignores_case(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return true };
+    // 1: tells case apart, 0: ignores it, -1: unknown
+    let r = unsafe { libc::pathconf(c.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+    r != 1
+}
+
+/// Names the way a folder compares them: as they are, or ignoring letter case.
+pub fn name_key(name: &str, ignore_case: bool) -> String {
+    if ignore_case { name.to_lowercase() } else { name.to_string() }
 }
 
 /// Whether two folder paths are the same folder (on this Mac, links in the paths count).
@@ -546,6 +568,22 @@ mod tests {
         assert!(!is_within(&format!("{l}/sub"), &r, false));
         assert!(is_within("/a/b", "/a/b/", false));
         assert!(!is_within("/a/bc", "/a/b", false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn case_of_names_on_this_mac() {
+        let base = std::env::temp_dir().join(format!("flyexplorer-vfs-case-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("probe.txt"), "x").unwrap();
+        // what the disk says matches what it does
+        let folds = base.join("PROBE.TXT").exists();
+        assert_eq!(local_ignores_case(&base), folds);
+        assert_eq!(LocalVfs.ignores_case(&base.to_string_lossy()), folds);
+        // a folder that isn't there counts as ignoring case (the safe guess)
+        assert!(local_ignores_case(&base.join("missing")));
+        assert_eq!(name_key("Report.TXT", true), "report.txt");
+        assert_eq!(name_key("Report.TXT", false), "Report.TXT");
         let _ = std::fs::remove_dir_all(&base);
     }
 

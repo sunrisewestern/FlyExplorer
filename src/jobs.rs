@@ -40,6 +40,8 @@ pub enum Msg {
     SyncPlan { token: u64, result: Res<Vec<crate::sync::Action>> },
     InfoLoaded { token: u64, result: Res<Vec<(String, Info)>> },
     QuickLook { result: Res<Vec<PathBuf>> },
+    /// Where copied items on a mounted share are on this Mac, for the system clipboard.
+    ClipPaths { token: u64, paths: Vec<PathBuf> },
 }
 
 #[derive(Clone, Debug)]
@@ -234,16 +236,71 @@ fn newer(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
     }
 }
 
-fn listing(conn: &Conn, dir: &str) -> Res<HashMap<String, Entry>> {
-    Ok(lock(conn).list(dir)?.into_iter().map(|e| (e.name.clone(), e)).collect())
+/// What a folder holds, found by name the way the folder compares names: where letter case
+/// is ignored (most disks on this Mac, SMB shares) “Report.txt” finds “report.txt”.
+#[derive(Default)]
+struct Names {
+    ignore_case: bool,
+    /// The folder on this Mac, when it is one (a disk here, a mounted share): a name that
+    /// isn't in the listing is looked up on the disk too, so the disk's own rules decide
+    /// (letter case, and accented letters stored composed or decomposed).
+    disk: Option<PathBuf>,
+    map: HashMap<String, Entry>,
 }
 
-/// Adds the steps that delete `path` (a file, or a folder and everything in it).
+impl Names {
+    fn with_case(ignore_case: bool) -> Self {
+        Names { ignore_case, ..Default::default() }
+    }
+    fn get(&self, name: &str) -> Option<Entry> {
+        if let Some(e) = self.map.get(&vfs::name_key(name, self.ignore_case)) {
+            return Some(e.clone());
+        }
+        // only a plain name in this folder (a server could send “..” or “a/b”)
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return None;
+        }
+        let at = self.disk.as_ref()?.join(name);
+        // as a listing shows it: a link to a folder is a folder, marked as a link
+        let lm = std::fs::symlink_metadata(&at).ok()?;
+        let link = lm.file_type().is_symlink();
+        let m = if link { std::fs::metadata(&at).unwrap_or(lm) } else { lm };
+        // the same item under another spelling: paths with either spelling reach it
+        Some(Entry { name: name.to_string(), is_dir: m.is_dir(), link, size: Some(m.len()), modified: m.modified().ok(), ..Default::default() })
+    }
+    fn has(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+    fn add(&mut self, e: Entry) {
+        self.map.insert(vfs::name_key(&e.name, self.ignore_case), e);
+    }
+}
+
+fn listing(conn: &Conn, dir: &str, ignore_case: bool) -> Res<Names> {
+    let (list, disk) = {
+        let mut c = lock(conn);
+        (c.list(dir)?, c.local_path(dir))
+    };
+    // a folder on this Mac: its disk answers for names not spelled as listed (exactly,
+    // where guessing the disk's rules could take two different names for one)
+    let mut names = Names { ignore_case: ignore_case && disk.is_none(), disk, map: HashMap::new() };
+    for e in list {
+        names.add(e);
+    }
+    Ok(names)
+}
+
+/// Adds the steps that delete `path` (a file, or a folder and everything in it). A link
+/// to a folder is deleted itself, never what is in the folder it points to.
 fn plan_delete(conn: &Conn, path: &str, is_dir: bool, on_dst: bool, steps: &mut Vec<Step>) -> Res<()> {
-    if is_dir {
+    let link_here = || {
+        let local = lock(conn).local_path(path);
+        local.is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+    };
+    if is_dir && !link_here() {
         let list = lock(conn).list(path)?;
         for e in list {
-            plan_delete(conn, &join(path, &e.name), e.is_dir, on_dst, steps)?;
+            plan_delete(conn, &join(path, &e.name), e.is_dir && !e.link, on_dst, steps)?;
         }
         steps.push(Step::DelDir { dst: on_dst, path: path.to_string(), quiet: false });
     } else {
@@ -252,8 +309,9 @@ fn plan_delete(conn: &Conn, path: &str, is_dir: bool, on_dst: bool, steps: &mut 
     Ok(())
 }
 
-/// Adds the steps that copy (or move) one item to `dst_dir/name`. `existing` is what is in
-/// `dst_dir` already when merging into it.
+/// Adds the steps that copy (or move) one item to `dst_dir/name`. When `merge`, `dst_dir/name`
+/// is a folder already and the item's contents go into it; `ignore_case` says how names
+/// there compare.
 #[allow(clippy::too_many_arguments)]
 fn plan_copy(
     src: &Conn,
@@ -264,16 +322,20 @@ fn plan_copy(
     name: &str,
     merge: bool,
     policy: Policy,
+    ignore_case: bool,
     steps: &mut Vec<Step>,
 ) -> Res<()> {
     let to = join(dst_dir, name);
     if item.is_dir {
         // a folder that can't be read must not look empty: its files would be written over
         let existing = if merge {
-            listing(dst, &to).map_err(|e| format!("“{to}” couldn't be read, so nothing in it was replaced.\n\n{e}"))?
+            listing(dst, &to, ignore_case).map_err(|e| format!("“{to}” couldn't be read, so nothing in it was replaced.\n\n{e}"))?
         } else {
-            HashMap::new()
+            Names::default()
         };
+        // what this copy puts there: two names that are one name there (they differ only
+        // in letter case) must not land on each other
+        let mut ours = Names::with_case(ignore_case);
         if !merge {
             steps.push(Step::MkDir(to.clone()));
         }
@@ -281,15 +343,23 @@ fn plan_copy(
         for e in list {
             let child = Item::from_entry(&item.path, &e);
             let mut child_merge = false;
-            if let Some(ex) = existing.get(&e.name) {
-                match resolve(policy, &child, ex) {
+            let mut name = e.name.clone();
+            if ours.has(&e.name) {
+                name = vfs::unique_name(&e.name, e.is_dir, &|n| ours.has(n) || existing.has(n));
+            } else if let Some(ex) = existing.get(&e.name) {
+                match resolve(policy, &child, &ex) {
                     Resolve::Skip => continue,
-                    Resolve::Merge => child_merge = true,
+                    // into the folder that is there, spelled as it is
+                    Resolve::Merge => {
+                        child_merge = true;
+                        name = ex.name.clone();
+                    }
                     Resolve::Overwrite => {}
-                    Resolve::ReplaceOther => plan_delete(dst, &join(&to, &e.name), ex.is_dir, true, steps)?,
+                    Resolve::ReplaceOther => plan_delete(dst, &join(&to, &ex.name), ex.is_dir && !ex.link, true, steps)?,
                 }
             }
-            plan_copy(src, dst, kind, &child, &to, &e.name, child_merge, policy, steps)?;
+            ours.add(Entry { name: name.clone(), is_dir: e.is_dir, ..Default::default() });
+            plan_copy(src, dst, kind, &child, &to, &name, child_merge, policy, ignore_case, steps)?;
         }
         if kind == Kind::Move {
             // stays when something inside was skipped
@@ -316,10 +386,12 @@ enum Resolve {
 
 /// What to do with an item whose name exists already (`Rename` is handled by the caller).
 fn resolve(policy: Policy, item: &Item, existing: &Entry) -> Resolve {
-    if item.is_dir && existing.is_dir {
+    // a link is replaced by the item itself: merging or writing through it would change
+    // the folder or file it points to, somewhere else
+    if item.is_dir && existing.is_dir && !existing.link {
         return Resolve::Merge;
     }
-    let replace = if item.is_dir != existing.is_dir { Resolve::ReplaceOther } else { Resolve::Overwrite };
+    let replace = if item.is_dir != existing.is_dir || existing.link { Resolve::ReplaceOther } else { Resolve::Overwrite };
     match policy {
         Policy::Skip => Resolve::Skip,
         Policy::Newer => {
@@ -350,7 +422,8 @@ fn transfer(
     let same_place = both_local || same_server(src, dst);
     // a move can be a rename only through one connection (or on this Mac)
     let can_rename = same || both_local;
-    let mut existing = listing(dst, dst_dir).map_err(|e| format!("The destination folder “{dst_dir}” couldn't be read, so nothing was copied or moved.\n\n{e}"))?;
+    let ignore_case = lock(dst).ignores_case(dst_dir);
+    let mut existing = listing(dst, dst_dir, ignore_case).map_err(|e| format!("The destination folder “{dst_dir}” couldn't be read, so nothing was copied or moved.\n\n{e}"))?;
     // places on this Mac (its disk, mounted shares) also compare by where the files really
     // are, whichever connection and path spelling reach them (/Volumes/x in a local tab and
     // the same share in an SMB tab)
@@ -382,7 +455,7 @@ fn transfer(
     if policy == Policy::Ask && top {
         run.check()?;
         let clashes: Vec<String> =
-            items.iter().filter(|it| !onto_itself(it) && existing.contains_key(it.dst_name())).map(|it| it.name.clone()).collect();
+            items.iter().filter(|it| !onto_itself(it) && existing.has(it.dst_name())).map(|it| it.name.clone()).collect();
         if !clashes.is_empty() {
             out.ask = clashes;
             return Ok(());
@@ -390,7 +463,11 @@ fn transfer(
     }
     let mut steps = Vec::new();
     // written only if every item could be planned, so undo never takes away what was there
+    // (folders merged into one that was there aren't written at all: undo would take away
+    // everything in it)
     let mut planned = Vec::new();
+    // what this transfer puts there (see plan_copy)
+    let mut ours = Names::with_case(ignore_case);
     for it in items {
         run.check()?;
         let want = it.dst_name().to_string();
@@ -401,24 +478,31 @@ fn transfer(
             if kind == Kind::Move {
                 continue;
             }
-            name = vfs::copy_name(&want, it.is_dir, &|n| existing.contains_key(n));
-        } else if let Some(ex) = existing.get(&want).cloned() {
+            name = vfs::copy_name(&want, it.is_dir, &|n| existing.has(n) || ours.has(n));
+        } else if ours.has(&want) {
+            name = vfs::unique_name(&want, it.is_dir, &|n| existing.has(n) || ours.has(n));
+        } else if let Some(ex) = existing.get(&want) {
             if policy == Policy::Rename {
-                name = vfs::unique_name(&want, it.is_dir, &|n| existing.contains_key(n));
+                name = vfs::unique_name(&want, it.is_dir, &|n| existing.has(n) || ours.has(n));
             } else {
                 match resolve(policy, it, &ex) {
                     Resolve::Skip => continue,
-                    Resolve::Merge => merge = true,
+                    // into the folder that is there, spelled as it is
+                    Resolve::Merge => {
+                        merge = true;
+                        name = ex.name.clone();
+                    }
                     Resolve::Overwrite => {}
                     Resolve::ReplaceOther => {
                         let mut del = Vec::new();
-                        plan_delete(dst, &join(dst_dir, &want), ex.is_dir, true, &mut del)?;
+                        plan_delete(dst, &join(dst_dir, &ex.name), ex.is_dir && !ex.link, true, &mut del)?;
                         run_steps(run, src, dst, del)?;
                     }
                 }
             }
         }
-        existing.insert(name.clone(), Entry { name: name.clone(), is_dir: it.is_dir, ..Default::default() });
+        existing.add(Entry { name: name.clone(), is_dir: it.is_dir, ..Default::default() });
+        ours.add(Entry { name: name.clone(), is_dir: it.is_dir, ..Default::default() });
         // a move inside one place is a rename
         if kind == Kind::Move && !merge && can_rename {
             let to = join(dst_dir, &name);
@@ -435,8 +519,10 @@ fn transfer(
                 continue;
             }
         }
-        plan_copy(src, dst, kind, it, dst_dir, &name, merge, policy, &mut steps)?;
-        planned.push((it.name.clone(), name.clone()));
+        plan_copy(src, dst, kind, it, dst_dir, &name, merge, policy, ignore_case, &mut steps)?;
+        if !merge {
+            planned.push((it.name.clone(), name.clone()));
+        }
     }
     if top {
         out.created.extend(planned);
@@ -536,8 +622,11 @@ fn copy_file(src: &Conn, dst: &Conn, from: &str, to: &str, progress: &mut dyn Fn
         return lock(src).download(from, &dl, progress);
     }
     // remote to remote: through a temporary file on this Mac
+    // (each side is locked in a statement of its own: src and dst can be one connection,
+    // and a guard kept alive while the other side is locked would wait on itself)
     let tmp = temp_file(&vfs::file_name(from));
-    let r = lock(src).download(from, &tmp, &mut |n| progress(n / 2)).and_then(|_| {
+    let got = lock(src).download(from, &tmp, &mut |n| progress(n / 2));
+    let r = got.and_then(|_| {
         let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         lock(dst).upload(&tmp, to, &mut |n| progress(size / 2 + n / 2))
     });
@@ -607,7 +696,10 @@ fn run_ops(run: &mut Run, ops: &[Op], out: &mut Output) -> Res<()> {
             }
             Op::Symlink { conn, target, path } => lock(conn).symlink(target, path)?,
             Op::Alias { conn, target, path } => {
-                let (t, p) = (lock(conn).local_path(target), lock(conn).local_path(path));
+                let (t, p) = {
+                    let mut c = lock(conn);
+                    (c.local_path(target), c.local_path(path))
+                };
                 match (t, p) {
                     (Some(t), Some(p)) => crate::mac::make_alias(&t, &p)?,
                     _ => return Err("Aliases can only be made on this Mac or on a mounted share".into()),
@@ -927,6 +1019,8 @@ mod tests {
         broken: Option<String>,
         /// Its files can be reached on this Mac too, like a mounted SMB share.
         mounted: bool,
+        /// Its names ignore letter case, like an SMB server.
+        folds: bool,
     }
 
     impl Vfs for FakeServer {
@@ -969,14 +1063,251 @@ mod tests {
         fn local_path(&mut self, path: &str) -> Option<PathBuf> {
             self.mounted.then(|| PathBuf::from(path))
         }
+        fn ignores_case(&mut self, _dir: &str) -> bool {
+            self.folds
+        }
     }
 
     fn server(place: &'static str, broken: Option<String>) -> Conn {
-        Arc::new(Mutex::new(Box::new(FakeServer { place, broken, mounted: false }) as Box<dyn Vfs>))
+        Arc::new(Mutex::new(Box::new(FakeServer { place, broken, mounted: false, folds: false }) as Box<dyn Vfs>))
+    }
+
+    fn folding_server(folds: bool) -> Conn {
+        Arc::new(Mutex::new(Box::new(FakeServer { place: "u@nas:445", broken: None, mounted: false, folds }) as Box<dyn Vfs>))
+    }
+
+    /// Like `go`, but a job that doesn't finish in time (waiting on itself) fails the test
+    /// instead of hanging it.
+    fn go_soon(work: Work) -> (Res<()>, Output) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn(1, work, Retry { tries: 0, delay: Duration::ZERO }, Arc::new(AtomicBool::new(false)), tx, egui::Context::default());
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Msg::JobDone { result, output, .. }) => return (result, output),
+                Ok(_) => {}
+                Err(_) => panic!("the job didn't finish: it waits on its own connection"),
+            }
+        }
     }
 
     fn mounted_share() -> Conn {
-        Arc::new(Mutex::new(Box::new(FakeServer { place: "guest@nas:445", broken: None, mounted: true }) as Box<dyn Vfs>))
+        Arc::new(Mutex::new(Box::new(FakeServer { place: "guest@nas:445", broken: None, mounted: true, folds: false }) as Box<dyn Vfs>))
+    }
+
+    #[test]
+    fn copies_within_one_server_connection() {
+        let d = setup("oneconn");
+        let c = server("u@h:22", None);
+        let (src, dst) = (d.join("src").to_string_lossy().to_string(), d.join("dst").to_string_lossy().to_string());
+        let a: Vec<Item> = items(&d).into_iter().filter(|i| i.name == "a.txt").collect();
+        // from one folder to another through the same connection (download, then upload)
+        let (r, _) = go_soon(Work::Transfer { kind: Kind::Copy, src: c.clone(), dst: c.clone(), dst_dir: dst, items: a.clone(), policy: Policy::Replace });
+        r.unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("dst/a.txt")).unwrap(), "new a");
+        assert_eq!(std::fs::read_to_string(d.join("dst/sub/b.txt")).unwrap(), "old b");
+        // Duplicate: onto itself through the same connection
+        let (r, out) = go_soon(Work::Transfer { kind: Kind::Copy, src: c.clone(), dst: c.clone(), dst_dir: src, items: a, policy: Policy::Ask });
+        r.unwrap();
+        assert_eq!(out.created, vec![("a.txt".to_string(), "a copy.txt".to_string())]);
+        assert_eq!(std::fs::read_to_string(d.join("src/a copy.txt")).unwrap(), "new a");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn alias_through_one_connection() {
+        let d = setup("alias");
+        let target = d.join("src/a.txt").to_string_lossy().to_string();
+        let path = d.join("dst/a alias").to_string_lossy().to_string();
+        let (r, _) = go_soon(Work::Ops(vec![Op::Alias { conn: conn(), target, path }]));
+        r.unwrap();
+        assert!(d.join("dst/a alias").exists());
+        // a server without local paths says so (and doesn't wait on itself either)
+        let (r, _) = go_soon(Work::Ops(vec![Op::Alias { conn: server("u@h:22", None), target: "/x".into(), path: "/y".into() }]));
+        assert!(r.unwrap_err().contains("Aliases"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// “Report.txt” going where “report.txt” is, on a place that ignores case.
+    fn case_setup(tag: &str) -> (PathBuf, Vec<Item>, String) {
+        let d = std::env::temp_dir().join(format!("flyexplorer-jobs-case-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/Sub")).unwrap();
+        std::fs::create_dir_all(d.join("dst/sub")).unwrap();
+        std::fs::write(d.join("src/Report.txt"), b"new").unwrap();
+        std::fs::write(d.join("src/Sub/B.txt"), b"new b").unwrap();
+        std::fs::write(d.join("dst/report.txt"), b"old").unwrap();
+        std::fs::write(d.join("dst/sub/b.txt"), b"old b").unwrap();
+        let s = d.join("src").to_string_lossy().to_string();
+        let mut it: Vec<Item> = vfs::list_local(std::path::Path::new(&s)).unwrap().iter().map(|e| Item::from_entry(&s, e)).collect();
+        it.sort_by(|x, y| x.name.cmp(&y.name));
+        let dst = d.join("dst").to_string_lossy().to_string();
+        (d, it, dst)
+    }
+
+    fn names_in(d: &std::path::Path) -> Vec<String> {
+        let mut n: Vec<String> = vfs::list_local(d).unwrap().into_iter().map(|e| e.name).collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_clash_where_case_is_ignored() {
+        // Ask: both names count as clashes, and nothing changes
+        let (d, it, dst) = case_setup("ask");
+        let (r, out) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: folding_server(true), dst_dir: dst.clone(), items: it.clone(), policy: Policy::Ask });
+        r.unwrap();
+        assert_eq!(out.ask, vec!["Report.txt".to_string(), "Sub".to_string()]);
+        assert_eq!(std::fs::read_to_string(d.join("dst/report.txt")).unwrap(), "old");
+        // ...where case counts, they are different files
+        let (r, out) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: folding_server(false), dst_dir: dst, items: it.iter().filter(|i| i.is_dir).cloned().collect(), policy: Policy::Ask });
+        assert!(r.is_ok() && out.ask.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+
+        // Skip: the file stays, and the folder is merged into the one that is there
+        let (d, it, dst) = case_setup("skip");
+        let (r, out) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: folding_server(true), dst_dir: dst, items: it, policy: Policy::Skip });
+        r.unwrap();
+        // the merged folder was there before: undo must not take it away
+        assert!(out.created.is_empty(), "{:?}", out.created);
+        assert_eq!(std::fs::read_to_string(d.join("dst/report.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(d.join("dst/sub/b.txt")).unwrap(), "old b");
+        assert_eq!(names_in(&d.join("dst")), vec!["report.txt".to_string(), "sub".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+
+        // Rename: a free name, the old file untouched
+        let (d, it, dst) = case_setup("rename");
+        let files: Vec<Item> = it.into_iter().filter(|i| !i.is_dir).collect();
+        let (r, out) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: folding_server(true), dst_dir: dst, items: files, policy: Policy::Rename });
+        r.unwrap();
+        assert_eq!(out.created, vec![("Report.txt".to_string(), "Report 2.txt".to_string())]);
+        assert_eq!(std::fs::read_to_string(d.join("dst/report.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(d.join("dst/Report 2.txt")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_items_one_name_where_case_is_ignored() {
+        // “Report.txt” and “report.txt” (from two folders) into one folder: both are kept
+        let d = std::env::temp_dir().join(format!("flyexplorer-jobs-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for x in ["a", "b", "dst"] {
+            std::fs::create_dir_all(d.join(x)).unwrap();
+        }
+        std::fs::write(d.join("a/Report.txt"), b"first").unwrap();
+        std::fs::write(d.join("b/report.txt"), b"second").unwrap();
+        std::fs::write(d.join("dst/report 2.txt"), b"there").unwrap();
+        let item = |dir: &str, name: &str| {
+            let p = d.join(dir).join(name);
+            Item { path: p.to_string_lossy().to_string(), name: name.into(), is_dir: false, size: Some(5), modified: Some(SystemTime::now()), to_name: None }
+        };
+        let dst = d.join("dst").to_string_lossy().to_string();
+        // a server that ignores case, and this Mac's disk (when it does: it usually does)
+        let mut places = vec![folding_server(true)];
+        if vfs::local_ignores_case(&d) {
+            places.push(conn());
+        }
+        for (policy, place) in [Policy::Replace, Policy::Newer, Policy::Skip, Policy::Rename].into_iter().flat_map(|p| places.iter().map(move |c| (p, c.clone()))) {
+            for f in names_in(&d.join("dst")) {
+                if f != "report 2.txt" {
+                    std::fs::remove_file(d.join("dst").join(f)).unwrap();
+                }
+            }
+            let items = vec![item("a", "Report.txt"), item("b", "report.txt")];
+            let (r, out) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: place, dst_dir: dst.clone(), items, policy });
+            r.unwrap();
+            assert_eq!(out.created, vec![("Report.txt".to_string(), "Report.txt".to_string()), ("report.txt".to_string(), "report 3.txt".to_string())], "{policy:?}");
+            assert_eq!(std::fs::read_to_string(d.join("dst/Report.txt")).unwrap(), "first", "{policy:?}");
+            assert_eq!(std::fs::read_to_string(d.join("dst/report 3.txt")).unwrap(), "second", "{policy:?}");
+            assert_eq!(std::fs::read_to_string(d.join("dst/report 2.txt")).unwrap(), "there", "{policy:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn links_to_folders_are_deleted_themselves() {
+        let d = setup("links");
+        let keep = d.join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("precious.txt"), b"keep me").unwrap();
+        std::os::unix::fs::symlink(&keep, d.join("dst/sub/link")).unwrap();
+        std::os::unix::fs::symlink(&keep, d.join("dst/top link")).unwrap();
+        let dst = d.join("dst").to_string_lossy().to_string();
+        // a folder with a link inside, and a link selected itself
+        let doomed = vec![
+            Item { path: format!("{dst}/sub"), name: "sub".into(), is_dir: true, size: None, modified: None, to_name: None },
+            Item { path: format!("{dst}/top link"), name: "top link".into(), is_dir: true, size: None, modified: None, to_name: None },
+        ];
+        let (r, _) = go_soon(Work::Delete { conn: conn(), items: doomed });
+        r.unwrap();
+        assert!(!d.join("dst/sub").exists() && std::fs::symlink_metadata(d.join("dst/top link")).is_err());
+        assert_eq!(std::fs::read_to_string(keep.join("precious.txt")).unwrap(), "keep me");
+        // a folder copied onto a link to a folder, and a file onto a link to a file:
+        // the links are replaced, what they point to stays as it was
+        std::os::unix::fs::symlink(&keep, d.join("dst/sub")).unwrap();
+        std::fs::remove_file(d.join("dst/a.txt")).unwrap();
+        std::os::unix::fs::symlink(keep.join("precious.txt"), d.join("dst/a.txt")).unwrap();
+        let (r, _) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: conn(), dst_dir: dst.clone(), items: items(&d), policy: Policy::Replace });
+        r.unwrap();
+        assert_eq!(std::fs::read_to_string(keep.join("precious.txt")).unwrap(), "keep me");
+        assert_eq!(vfs::list_local(&keep).unwrap().len(), 1, "nothing was merged into the linked folder");
+        assert!(!std::fs::symlink_metadata(d.join("dst/sub")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(d.join("dst/sub/b.txt")).unwrap(), "new b");
+        assert_eq!(std::fs::read_to_string(d.join("dst/a.txt")).unwrap(), "new a");
+        // a file replacing a link to a folder (another case where case is ignored)
+        std::os::unix::fs::symlink(&keep, d.join("dst/folder")).unwrap();
+        std::fs::write(d.join("src/Folder"), b"a file").unwrap();
+        let file = vec![Item { path: d.join("src/Folder").to_string_lossy().to_string(), name: "Folder".into(), is_dir: false, size: Some(6), modified: None, to_name: None }];
+        let (r, _) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: conn(), dst_dir: dst, items: file, policy: Policy::Replace });
+        r.unwrap();
+        assert_eq!(std::fs::read_to_string(keep.join("precious.txt")).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_disk_decides_for_names_spelled_differently() {
+        // “café.txt” with the accent as one letter (as servers send it) going where
+        // “café.txt” is stored with the accent as a mark of its own (as older Macs wrote
+        // it), and a name that differs only in case: this Mac's disks take each pair for one
+        let d = std::env::temp_dir().join(format!("flyexplorer-jobs-nfd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        let (composed, decomposed) = ("caf\u{e9}.txt", "cafe\u{301}.txt");
+        std::fs::write(d.join("src").join(composed), b"new").unwrap();
+        std::fs::write(d.join("src/NOTES.txt"), b"new notes").unwrap();
+        std::fs::write(d.join("dst").join(decomposed), b"old").unwrap();
+        std::fs::write(d.join("dst/notes.txt"), b"old notes").unwrap();
+        let one_accent = d.join("dst").join(composed).exists();
+        let one_case = d.join("dst/NOTES.txt").exists();
+        let s = d.join("src").to_string_lossy().to_string();
+        let mut it: Vec<Item> = vfs::list_local(std::path::Path::new(&s)).unwrap().iter().map(|e| Item::from_entry(&s, e)).collect();
+        it.sort_by(|x, y| x.name.cmp(&y.name));
+        let dst = d.join("dst").to_string_lossy().to_string();
+        // on this Mac (and on a mounted share) the disk is asked, whatever its rules
+        for dst_conn in [conn(), mounted_share()] {
+            let (r, out) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: dst_conn, dst_dir: dst.clone(), items: it.clone(), policy: Policy::Ask });
+            r.unwrap();
+            // (named as listed: a disk may store the accent either way)
+            let mut want: Vec<String> = it
+                .iter()
+                .filter(|i| (i.name == "NOTES.txt" && one_case) || (i.name != "NOTES.txt" && one_accent))
+                .map(|i| i.name.clone())
+                .collect();
+            want.sort();
+            let mut got = out.ask.clone();
+            got.sort();
+            assert_eq!(got, want);
+        }
+        if one_accent && one_case {
+            let (r, _) = go_soon(Work::Transfer { kind: Kind::Copy, src: conn(), dst: conn(), dst_dir: dst.clone(), items: it, policy: Policy::Skip });
+            r.unwrap();
+            assert_eq!(std::fs::read_to_string(d.join("dst").join(decomposed)).unwrap(), "old");
+            assert_eq!(names_in(&d.join("dst")).len(), 2, "nothing was added");
+            assert_eq!(std::fs::read_to_string(d.join("dst/notes.txt")).unwrap(), "old notes");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

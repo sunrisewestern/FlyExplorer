@@ -4230,6 +4230,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&t);
     }
 
+    /// A server that is reached nowhere: everything fails, and nothing is on this Mac.
+    struct Nowhere;
+
+    impl crate::vfs::Vfs for Nowhere {
+        fn label(&self) -> String {
+            "nowhere".into()
+        }
+        fn kind(&self) -> &'static str {
+            "SMB"
+        }
+        fn home(&mut self) -> crate::vfs::Res<String> {
+            Ok("/".into())
+        }
+        fn list(&mut self, _: &str) -> crate::vfs::Res<Vec<crate::vfs::Entry>> {
+            Err("nowhere".into())
+        }
+        fn mkdir(&mut self, _: &str) -> crate::vfs::Res<()> {
+            Err("nowhere".into())
+        }
+        fn remove_file(&mut self, _: &str) -> crate::vfs::Res<()> {
+            Err("nowhere".into())
+        }
+        fn remove_dir(&mut self, _: &str) -> crate::vfs::Res<()> {
+            Err("nowhere".into())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> crate::vfs::Res<()> {
+            Err("nowhere".into())
+        }
+        fn download(&mut self, _: &str, _: &std::path::Path, _: &mut dyn FnMut(u64)) -> crate::vfs::Res<()> {
+            Err("nowhere".into())
+        }
+        fn upload(&mut self, _: &std::path::Path, _: &str, _: &mut dyn FnMut(u64)) -> crate::vfs::Res<()> {
+            Err("nowhere".into())
+        }
+    }
+
+    /// Called from `window_interactions` (each test of its own would set HOME again while
+    /// another runs).
+    fn busy_connections_and_background_errors(ctx: &egui::Context, app: &mut App) {
+        use crate::jobs::{Conn, Msg};
+        use std::sync::{Arc, Mutex};
+        app.dialog = None;
+        app.waiting_dialogs.clear();
+        // a folder with something in it is shown (an error for another folder must not
+        // empty it)
+        app.panes[0].entries = vec![crate::vfs::Entry { name: "shown.txt".into(), ..Default::default() }];
+
+        // ---- a folder that couldn't be opened while a dialog is open: said once it closes
+        app.dialog = Some(Dialog::Message("already open".into()));
+        // (a listing still on its way for this tab no longer counts)
+        app.panes[0].seq += 1;
+        let (uid, seq) = (app.panes[0].uid, app.panes[0].seq);
+        let path = format!("{}/nowhere", app.panes[0].path);
+        app.tx.send(Msg::Listed { uid, seq, path, result: Err("boom".into()), select: None }).unwrap();
+        frame(ctx, app, vec![]);
+        assert!(matches!(&app.dialog, Some(Dialog::Message(m)) if m == "already open"), "the open dialog was replaced");
+        assert!(app.waiting_dialogs.iter().any(|d| matches!(d, Dialog::Message(m) if m == "boom")), "the listing error was dropped");
+        app.dialog = None;
+        app.waiting_dialogs.clear();
+
+        // ---- a share tab whose connection a job holds: the window doesn't wait for it
+        // (held until the test says so; a window that waits would be let go after a while,
+        // so a regression fails instead of hanging)
+        let busy: Conn = Arc::new(Mutex::new(Box::new(Nowhere) as Box<dyn crate::vfs::Vfs>));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let busy = busy.clone();
+            std::thread::spawn(move || {
+                let _g = busy.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = go_rx.recv_timeout(std::time::Duration::from_secs(10));
+            })
+        };
+        held_rx.recv().unwrap();
+        let old_conn = std::mem::replace(&mut app.panes[0].conn, busy.clone());
+        let (old_proto, old_path, old_on) = (app.panes[0].protocol, app.panes[0].path.clone(), app.panes[0].on_server);
+        app.panes[0].protocol = Some(crate::favorites::Protocol::Smb);
+        app.panes[0].on_server = true;
+        app.panes[0].path = "/share".into();
+        app.panes[0].entries = vec![crate::vfs::Entry { name: "a.txt".into(), ..Default::default() }];
+        app.panes[0].select_only("a.txt");
+        app.active = 0;
+        let t = std::time::Instant::now();
+        app.copy_items(false);
+        assert!(app.clip.as_ref().is_some_and(|c| c.items.len() == 1));
+        // the connection for that tab failed again (a reconnect): it isn't waited on either
+        let uid = app.panes[0].uid;
+        app.tx.send(Msg::Connected { uid, result: Err("refused".into()), fav: crate::favorites::Favorite::new(), goto: None }).unwrap();
+        frame(ctx, app, vec![]);
+        let waited = t.elapsed();
+        assert!(busy.try_lock().is_err(), "the connection was let go before the window was done");
+        go_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(waited < std::time::Duration::from_secs(5), "the window waited for a busy connection");
+        assert!(matches!(&app.dialog, Some(Dialog::Message(m)) if m.contains("refused")));
+        assert_eq!(app.panes[0].protocol, Some(crate::favorites::Protocol::Smb), "a working server tab was reset");
+        app.panes[0].conn = old_conn;
+        app.panes[0].protocol = old_proto;
+        app.panes[0].on_server = old_on;
+        app.panes[0].path = old_path;
+        app.clip = None;
+        app.dialog = None;
+    }
+
     #[test]
     fn window_interactions() {
         let (ctx, mut app) = test_app();
@@ -4421,5 +4526,7 @@ mod tests {
         app.apply_theme(&ctx);
         frame(&ctx, &mut app, vec![]);
         assert!(!ctx.global_style().visuals.dark_mode);
+
+        busy_connections_and_background_errors(&ctx, &mut app);
     }
 }

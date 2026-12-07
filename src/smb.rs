@@ -298,6 +298,10 @@ impl Vfs for SmbVfs {
         Self::split(path)?;
         self.local(path).ok()
     }
+    fn ignores_case(&mut self, dir: &str) -> bool {
+        // the mounted share says; SMB servers usually ignore case
+        self.local_path(dir).is_none_or(|p| crate::vfs::local_ignores_case(&p))
+    }
     fn disconnect(&mut self) {
         for p in self.mounted_here.drain(..) {
             let _ = std::process::Command::new("/usr/sbin/diskutil").arg("unmount").arg(&p).output();

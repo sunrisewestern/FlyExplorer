@@ -95,6 +95,9 @@ fn next_uid() -> u64 {
 pub struct Pane {
     pub uid: u64,
     pub conn: Conn,
+    /// `conn` is the server's own connection (a tab waiting for its server has a stand-in
+    /// on this Mac until it is connected).
+    pub on_server: bool,
     pub title: String,
     pub protocol: Option<Protocol>,
     /// The server this tab is connected to (without its password).
@@ -158,6 +161,7 @@ impl Pane {
         Pane {
             uid: next_uid(),
             conn,
+            on_server: false,
             title: "This Mac".into(),
             protocol: None,
             server: None,
@@ -206,6 +210,7 @@ impl Pane {
     /// A new tab showing the same place and folder (sharing the connection).
     pub fn twin(&self) -> Pane {
         let mut p = Pane::with_conn(self.conn.clone(), self.path.clone());
+        p.on_server = self.on_server;
         p.title = self.title.clone();
         p.protocol = self.protocol;
         p.server = self.server.clone();
@@ -227,6 +232,18 @@ impl Pane {
     /// On this Mac, or on an SMB share mounted on it: the Trash, tags and aliases work.
     pub fn local_like(&self) -> bool {
         !self.is_remote() || self.protocol == Some(Protocol::Smb)
+    }
+
+    /// A server tab still waiting for its connection (it has only a stand-in on this Mac).
+    pub fn connecting(&self) -> bool {
+        self.is_remote() && !self.on_server
+    }
+
+    /// Paths on this Mac for paths in this tab, when they can be told without the tab's
+    /// connection (which a job may hold for a long time): a tab on this Mac. None for
+    /// servers and shares: ask the connection on another thread.
+    pub fn local_paths_now(&self, paths: &[String]) -> Option<Vec<PathBuf>> {
+        (!self.is_remote()).then(|| paths.iter().map(PathBuf::from).collect())
     }
 
     pub fn entry_size(&self, e: &Entry) -> Option<u64> {
@@ -591,6 +608,8 @@ pub struct FileClip {
     /// The system clipboard's change count right after copying: when it moves on,
     /// something else was copied since.
     pub pb_count: isize,
+    /// Tells this copy apart from later ones (its paths on this Mac may come in later).
+    pub token: u64,
 }
 
 /// Items being dragged with the mouse.
@@ -1258,8 +1277,9 @@ impl App {
     }
 
     /// Gives a tab a new connection; the old one closes when no other tab uses it.
-    fn set_conn(&mut self, uid: u64, conn: Conn) {
+    fn set_conn(&mut self, uid: u64, conn: Conn, on_server: bool) {
         let Some(p) = self.panes.by_uid(uid) else { return };
+        p.on_server = on_server;
         let old = std::mem::replace(&mut p.conn, conn);
         self.release(old);
     }
@@ -1277,7 +1297,7 @@ impl App {
 
     pub fn disconnect(&mut self, side: usize) {
         let uid = self.panes[side].uid;
-        self.set_conn(uid, local_conn());
+        self.set_conn(uid, local_conn(), false);
         let home = home_path();
         let p = &mut self.panes[side];
         p.protocol = None;
@@ -1661,6 +1681,18 @@ impl App {
                 self.start_transfer_to(kind, src, src_dir, items, dest, Policy::Ask);
                 return;
             };
+            // names spelled differently can be one name there (“Report.txt” and “report.txt”
+            // where case is ignored, accents stored two ways): only the job can ask the disk
+            // (never this thread), so when that could be, it does the asking for all of them
+            // (a question about some names would let the answer replace the others unasked)
+            let maybe = |i: &Item| {
+                let n = i.dst_name();
+                !n.is_ascii() || names.iter().any(|x| x != n && x.to_lowercase() == n.to_lowercase())
+            };
+            if items.iter().any(maybe) {
+                self.start_transfer_to(kind, src, src_dir, items, dest, Policy::Ask);
+                return;
+            }
             let clashes: Vec<String> = items.iter().filter(|i| names.iter().any(|n| *n == i.dst_name())).map(|i| i.name.clone()).collect();
             if !clashes.is_empty() {
                 self.dialog = Some(Dialog::Conflict { kind, items, clashes, src, src_dir, dest });
@@ -1737,14 +1769,28 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let local_paths: Vec<PathBuf> = if p.local_like() {
-            let mut c = lock(&p.conn);
-            items.iter().filter_map(|i| c.local_path(&i.path)).collect()
-        } else {
-            Vec::new()
-        };
-        let pb_count = if local_paths.len() == items.len() { crate::mac::pasteboard_write_files(&local_paths) } else { crate::mac::pasteboard_change_count() };
-        self.clip = Some(FileClip { conn: p.conn.clone(), dir: items_dir(&items, &p.path), items, cut, local: !p.is_remote(), pb_count });
+        let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+        let mut pb_count = crate::mac::pasteboard_change_count();
+        let token = self.token();
+        let p = &self.panes[a];
+        if let Some(local) = p.local_paths_now(&paths) {
+            pb_count = crate::mac::pasteboard_write_files(&local);
+        } else if p.local_like() && !p.connecting() {
+            // a mounted share: the connection knows where, and a job may be using it, so
+            // it is asked on another thread and the clipboard is filled when it answers
+            let (conn, tx, ctx) = (p.conn.clone(), self.tx.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let found: Option<Vec<PathBuf>> = {
+                    let mut c = lock(&conn);
+                    paths.iter().map(|x| c.local_path(x)).collect()
+                };
+                if let Some(paths) = found {
+                    let _ = tx.send(Msg::ClipPaths { token, paths });
+                    ctx.request_repaint();
+                }
+            });
+        }
+        self.clip = Some(FileClip { conn: p.conn.clone(), dir: items_dir(&items, &p.path), items, cut, local: !p.is_remote(), pb_count, token });
     }
 
     /// Whether ⌘V has something to paste (cheap: the system clipboard is read only when it changed).
@@ -2170,6 +2216,13 @@ impl App {
                         }
                     }
                 }
+                Msg::ClipPaths { token, paths } => {
+                    // still the latest copy, and nothing else was copied meanwhile
+                    let now = crate::mac::pasteboard_change_count();
+                    if let Some(c) = self.clip.as_mut().filter(|c| c.token == token && c.pb_count == now) {
+                        c.pb_count = crate::mac::pasteboard_write_files(&paths);
+                    }
+                }
                 Msg::QuickLook { result } => match result {
                     Ok(files) if !files.is_empty() => match crate::mac::quick_look(&files) {
                         Ok(child) => self.ql = Some(child),
@@ -2233,7 +2286,7 @@ impl App {
                 if dialog_target == Some(uid) {
                     self.dialog = None;
                 }
-                self.set_conn(uid, Arc::new(Mutex::new(v)));
+                self.set_conn(uid, Arc::new(Mutex::new(v)), true);
                 let start = goto.unwrap_or(home);
                 let mut server = fav.clone();
                 server.password.clear();
@@ -2267,8 +2320,9 @@ impl App {
                 }
                 if let Some(p) = self.panes.by_uid(uid) {
                     p.loading = None;
-                    // a workspace tab waiting for its server: fall back to this Mac
-                    reset = p.protocol.is_some() && !lock(&p.conn).is_remote();
+                    // a workspace tab waiting for its server: fall back to this Mac (told
+                    // without locking the connection, which a job may hold)
+                    reset = p.protocol.is_some() && !p.on_server;
                 }
                 if reset {
                     if let Some(p) = self.panes.by_uid(uid) {
@@ -2401,7 +2455,7 @@ impl App {
             }
         }
         if let Some(m) = message {
-            self.dialog.get_or_insert(Dialog::Message(m));
+            self.show_dialog(Dialog::Message(m));
         }
         for rel in relist {
             // folders gone meanwhile fold without a word
@@ -2501,7 +2555,7 @@ impl App {
                     return;
                 }
                 let msg = format!("“{}” can't be unfolded: {e}", vfs::file_name(&rel));
-                self.dialog.get_or_insert(Dialog::Message(msg));
+                self.show_dialog(Dialog::Message(msg));
                 return;
             }
         };
@@ -2849,6 +2903,10 @@ impl App {
     /// panel for items on servers.
     pub fn get_info(&mut self, side: usize) {
         let p = &self.panes[side];
+        if p.connecting() {
+            self.dialog = Some(Dialog::Message(format!("{} isn't connected yet.", p.title)));
+            return;
+        }
         if !p.local_like() {
             self.open_info(side);
             return;
@@ -2857,16 +2915,25 @@ impl App {
         if paths.is_empty() {
             paths.push(p.path.clone());
         }
-        let local: Vec<PathBuf> = {
-            let mut c = lock(&p.conn);
-            paths.iter().filter_map(|x| c.local_path(x)).collect()
-        };
-        if local.is_empty() {
+        let now = p.local_paths_now(&paths);
+        // the list of shares isn't a folder on this Mac
+        if now.is_none() && paths.iter().all(|x| x.trim_matches('/').is_empty()) {
             self.open_info(side);
             return;
         }
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        // a share's folder on this Mac comes from its connection, which a job may be
+        // using: asked on the other thread
+        let (conn, tx, ctx) = (p.conn.clone(), self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
+            let local = now.unwrap_or_else(|| {
+                let mut c = lock(&conn);
+                paths.iter().filter_map(|x| c.local_path(x)).collect()
+            });
+            if local.is_empty() {
+                let _ = tx.send(Msg::Opened { result: Err("The share isn't mounted on this Mac, so Finder can't show its info.".into()) });
+                ctx.request_repaint();
+                return;
+            }
             let result = crate::mac::finder_info(&local).map_err(|e| format!("Finder couldn't show the info window. Allow FlyExplorer to control Finder in System Settings → Privacy & Security → Automation.\n\n{e}"));
             let _ = tx.send(Msg::Opened { result });
             ctx.request_repaint();
@@ -3013,12 +3080,15 @@ impl App {
         }
         let (mut ops, mut undo, mut all, mut select) = (Vec::new(), Vec::new(), Vec::new(), None);
         for (dir, items) in by_dir {
-            let mut taken = p.names_in(&dir);
+            // free whether or not the place ignores letter case (the undo steps below name
+            // it); on this Mac the disk is asked too (accents can be stored two ways)
+            let mut taken: HashSet<String> = p.names_in(&dir).into_iter().map(|n| n.to_lowercase()).collect();
+            let on_disk = |x: &str| local && std::fs::symlink_metadata(vfs::join(&dir, x)).is_ok();
             let items: Vec<Item> = items
                 .into_iter()
                 .map(|mut it| {
-                    let n = vfs::copy_name(&it.name, it.is_dir, &|x| taken.contains(x));
-                    taken.insert(n.clone());
+                    let n = vfs::copy_name(&it.name, it.is_dir, &|x| taken.contains(&x.to_lowercase()) || on_disk(x));
+                    taken.insert(n.to_lowercase());
                     it.to_name = Some(n);
                     it
                 })
@@ -3127,6 +3197,10 @@ impl App {
     /// The terminal app is driven off the main thread: iTerm's AppleScript can take a while.
     pub fn open_terminal(&mut self, side: usize, dir: String) {
         let p = &self.panes[side];
+        if p.connecting() {
+            self.dialog = Some(Dialog::Message(format!("{} isn't connected yet.", p.title)));
+            return;
+        }
         let app = self.settings.terminal.clone();
         let job: Res<Box<dyn FnOnce() -> Res<()> + Send>> = match (p.protocol, &p.server) {
             (None, _) => Ok(Box::new(move || crate::mac::open_terminal_at(&app, std::path::Path::new(&dir)))),
@@ -3135,10 +3209,17 @@ impl App {
                 let f = f.clone();
                 Ok(Box::new(move || crate::mac::open_terminal_ssh(&app, f.username.trim(), &f.host, f.port, &f.key_path, &dir)))
             }
-            (Some(Protocol::Smb), _) => match lock(&p.conn).local_path(&dir) {
-                Some(l) => Ok(Box::new(move || crate::mac::open_terminal_at(&app, &l))),
-                None => Err("Open a share first.".into()),
-            },
+            (Some(Protocol::Smb), _) if dir.trim_matches('/').is_empty() => Err("Open a share first.".into()),
+            // where the share is mounted comes from its connection, which a job may be using
+            (Some(Protocol::Smb), _) => {
+                let conn = p.conn.clone();
+                Ok(Box::new(move || {
+                    let l = lock(&conn)
+                        .local_path(&dir)
+                        .ok_or_else(|| "The terminal couldn't be opened there: the share isn't mounted on this Mac.".to_string())?;
+                    crate::mac::open_terminal_at(&app, &l)
+                }))
+            }
             _ => Err("Terminal can be opened on this Mac, on mounted shares and on SFTP servers.".into()),
         };
         match job {
@@ -3158,13 +3239,30 @@ impl App {
         let a = self.active;
         let p = &self.panes[a];
         let path = p.target_items().first().map(|i| i.path.clone()).unwrap_or_else(|| p.path.clone());
-        let local = if p.is_remote() { lock(&p.conn).local_path(&path) } else { Some(PathBuf::from(&path)) };
-        match local {
-            Some(l) => {
-                let _ = crate::mac::reveal_in_finder(&l);
-            }
-            None => self.dialog = Some(Dialog::Message("Only items on this Mac or on mounted shares can be shown in Finder.".into())),
+        const ONLY: &str = "Only items on this Mac or on mounted shares can be shown in Finder.";
+        if p.connecting() {
+            self.dialog = Some(Dialog::Message(format!("{} isn't connected yet.", p.title)));
+            return;
         }
+        if !p.local_like() {
+            self.dialog = Some(Dialog::Message(ONLY.into()));
+            return;
+        }
+        // a share's folder on this Mac comes from its connection, which a job may be using
+        let now = p.local_paths_now(std::slice::from_ref(&path)).and_then(|v| v.into_iter().next());
+        let (conn, tx, ctx) = (p.conn.clone(), self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let local = now.or_else(|| lock(&conn).local_path(&path));
+            match local {
+                Some(l) => {
+                    let _ = crate::mac::reveal_in_finder(&l);
+                }
+                None => {
+                    let _ = tx.send(Msg::Opened { result: Err(ONLY.into()) });
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     /// Apps that can open files like `name`, cached by extension.
