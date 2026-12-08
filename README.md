@@ -63,7 +63,18 @@ Requires **macOS 11.0 or later** (Apple Silicon `arm64` builds provided on GitHu
 
 1. Download `FlyExplorer-<version>-arm64.dmg` (or `.app.zip`) from the [Releases](https://github.com/sunrisewestern/FlyExplorer/releases) page.
 2. Drag `FlyExplorer.app` to **Applications**.
-3. Because release builds are not notarized with an Apple Developer ID (they are self-signed, or ad hoc signed when the release workflow has no signing certificate), right-click `FlyExplorer.app` and choose **Open** on first launch (or clear quarantine with `xattr -cr /Applications/FlyExplorer.app`).
+3. Open `FlyExplorer.app`. The first time, macOS says *Apple could not verify "FlyExplorer.app" is free of malware*, because release builds are self-signed rather than notarized with an Apple Developer ID. Allow it once:
+   1. Click **Done** in the warning (not Move to Trash).
+   2. Open **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to the line about FlyExplorer.
+   3. Confirm with your password or Touch ID, then click **Open**.
+
+   Or clear the download's quarantine flag in Terminal, then open the app as usual:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/FlyExplorer.app
+   ```
+
+   On macOS 14 and earlier, right-clicking the app and choosing **Open** also works. Each new version you download asks once more.
 
 ---
 
