@@ -804,6 +804,10 @@ pub struct App {
     pub devices: Vec<(String, String)>,
     devices_at: Option<Instant>,
     pub apps_cache: HashMap<String, Vec<crate::mac::AppInfo>>,
+    /// App icons for the Open With menu, by app path; None while loading or when there's none.
+    pub app_icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// Icons read on a background thread, waiting to become textures.
+    app_icons_done: Arc<Mutex<Vec<(PathBuf, crate::mac::Thumb)>>>,
     /// The files in the Templates folder (File ▸ New Document).
     pub templates: crate::templates::Watch,
     /// The Quick Look panel: what it was asked to show, and for which tab.
@@ -957,6 +961,8 @@ impl App {
             devices: Vec::new(),
             devices_at: None,
             apps_cache: HashMap::new(),
+            app_icons: HashMap::new(),
+            app_icons_done: Arc::new(Mutex::new(Vec::new())),
             templates: crate::templates::Watch::new(crate::templates::dir()),
             ql: None,
             ctx,
@@ -3502,6 +3508,16 @@ impl App {
         });
     }
 
+    /// Turns app icons read in the background into textures. Call once a frame.
+    pub fn poll_app_icons(&mut self) {
+        let done = std::mem::take(&mut *self.app_icons_done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        for (path, icon) in done {
+            let img = egui::ColorImage::from_rgba_unmultiplied([icon.width, icon.height], &icon.rgba);
+            let tex = self.ctx.load_texture(format!("app-icon:{}", path.display()), img, egui::TextureOptions::LINEAR);
+            self.app_icons.insert(path, Some(tex));
+        }
+    }
+
     /// Apps that can open files like `name`, cached by extension.
     pub fn apps_for(&mut self, side: usize, name: &str) -> Vec<crate::mac::AppInfo> {
         let ext = vfs::file_name(name).rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
@@ -3521,6 +3537,24 @@ impl App {
             }
         };
         let apps = crate::mac::apps_for(&sample);
+        // icons load off the UI thread (about 30 ms each the first time); the menu shows each as it arrives
+        let missing: Vec<PathBuf> = apps.iter().take(25).map(|a| a.path.clone()).filter(|path| !self.app_icons.contains_key(path)).collect();
+        if !missing.is_empty() {
+            for path in &missing {
+                self.app_icons.insert(path.clone(), None);
+            }
+            let done = self.app_icons_done.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                for path in missing {
+                    // 32 px: sharp at the menu's 16 points on Retina screens
+                    if let Some(icon) = crate::mac::file_icon(&path, 32.0) {
+                        done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((path, icon));
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
         self.apps_cache.insert(ext, apps.clone());
         apps
     }

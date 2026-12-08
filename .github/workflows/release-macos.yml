@@ -26,6 +26,31 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
+      # MACOS_SIGN_P12 (base64 .p12 of the "Local Self-Signed" identity) and
+      # MACOS_SIGN_P12_PASSWORD: with them every release has the same signature,
+      # so macOS keeps folder access across updates. Without them it's ad hoc.
+      - name: Import signing certificate
+        env:
+          P12: ${{ secrets.MACOS_SIGN_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then
+            echo "::warning::No MACOS_SIGN_P12 secret; the app is signed ad hoc"
+            echo "FLYEXPLORER_SIGN_ID=-" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/sign.keychain-db"
+          KEYCHAIN_PW=$(uuidgen)
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+          security import "$RUNNER_TEMP/sign.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/sign.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          echo "FLYEXPLORER_SIGN_ID=Local Self-Signed" >> "$GITHUB_ENV"
+
       - name: Build macOS .app bundle and .dmg
         run: ./scripts/package-macos.sh
 

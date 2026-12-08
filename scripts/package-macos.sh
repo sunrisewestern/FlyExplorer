@@ -1,7 +1,11 @@
 #!/bin/sh
 # Builds FlyExplorer.app and a .dmg holding it, in dist/.
-# The app is signed ad hoc (it runs on this Mac; other Macs need it opened with
-# right-click → Open once, or a Developer ID signature).
+# The app is signed with a code-signing certificate, so every build has the
+# same identity and macOS keeps the folder access (Downloads, Desktop,
+# Documents...) granted to earlier builds. FLYEXPLORER_SIGN_ID names the
+# certificate (or its SHA-1); "-" signs ad hoc. Unset, the keychain's
+# "Local Self-Signed" certificate is used if there is one, else the app is
+# signed ad hoc and macOS asks for folder access again after each update.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -56,7 +60,15 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP"
+DEFAULT_SIGN_ID="Local Self-Signed"
+if [ -n "${FLYEXPLORER_SIGN_ID:-}" ]; then
+	codesign --force --deep --sign "$FLYEXPLORER_SIGN_ID" "$APP"
+elif security find-identity -v -p codesigning | grep -qF "\"$DEFAULT_SIGN_ID\""; then
+	codesign --force --deep --sign "$DEFAULT_SIGN_ID" "$APP"
+else
+	echo "warning: no \"$DEFAULT_SIGN_ID\" certificate; signing ad hoc (macOS will ask for folder access again after this update)" >&2
+	codesign --force --deep --sign - "$APP"
+fi
 codesign --verify --deep --strict "$APP"
 
 DMG="$DIST/$NAME-$VERSION-$ARCH.dmg"

@@ -801,6 +801,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn app_icon_has_pixels() {
+        let icon = file_icon(Path::new("/System/Applications/TextEdit.app"), 32.0).expect("an icon");
+        assert_eq!((icon.width, icon.height), (32, 32));
+        assert_eq!(icon.rgba.len(), 32 * 32 * 4);
+        // some pixels drawn, some see-through around the shape
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 255));
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 0));
+    }
+
+    #[test]
     fn trash_and_tags_round_trip() {
         let dir = std::env::temp_dir().join(format!("flyexplorer-mac-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1474,6 +1484,30 @@ unsafe fn cg_image_pixels(img: *mut c_void, max_px: f64) -> Option<Thumb> {
         }
     }
     Some(Thumb { width: w, height: h, rgba })
+}
+
+/// The icon Finder shows for a file or app bundle, at most `px` pixels on its long side.
+/// NSWorkspace is thread-safe, so any thread will do.
+pub fn file_icon(path: &Path, px: f64) -> Option<Thumb> {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let cg_image: unsafe extern "C" fn(Id, Sel, *mut CGRect, Id, Id) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+        let ws = send0(class("NSWorkspace"), sel("sharedWorkspace"));
+        let path_str = CFString::new(&path.to_string_lossy());
+        let icon = if ws.is_null() { std::ptr::null_mut() } else { send1(ws, sel("iconForFile:"), path_str.as_concrete_TypeRef() as Id) };
+        let out = if icon.is_null() {
+            None
+        } else {
+            // asks for the representation that best fits px × px; the CGImage lives in the pool
+            let mut rect = CGRect { x: 0.0, y: 0.0, width: px, height: px };
+            let img = cg_image(icon, sel("CGImageForProposedRect:context:hints:"), &mut rect, std::ptr::null_mut(), std::ptr::null_mut());
+            cg_image_pixels(img, px)
+        };
+        objc_autoreleasePoolPop(pool);
+        out
+    }
 }
 
 /// Asks Quick Look for a thumbnail of a file on this Mac, at most `max_px` pixels on its long

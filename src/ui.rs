@@ -583,7 +583,8 @@ fn entry_menu(ui: &mut egui::Ui, app: &App, e: &Entry, local_like: bool, cmds: &
             Some(apps) if !apps.is_empty() => {
                 for a in apps.iter().take(25) {
                     let label = if a.default { format!("{} (default)", a.name) } else { a.name.clone() };
-                    if ui.button(label).clicked() {
+                    let icon = app.app_icons.get(&a.path).and_then(Option::as_ref).map(|t| egui::Image::new(t).fit_to_exact_size(egui::vec2(16.0, 16.0)));
+                    if ui.add(egui::Button::opt_image_and_text(icon, Some(label.into()))).clicked() {
                         cmds.push(Cmd::OpenWith(a.path.clone()));
                         ui.close();
                     }
@@ -3977,6 +3978,7 @@ impl App {
             self.file_icons = Some(crate::file_icons::load_atlas(&ctx));
         }
         self.poll();
+        self.poll_app_icons();
         crate::thumbs::poll(&ctx);
         // a dialog waiting for its turn opens before any keys reach what is behind it
         if self.dialog.is_none() {

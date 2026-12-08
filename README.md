@@ -63,7 +63,7 @@ Requires **macOS 11.0 or later** (Apple Silicon `arm64` builds provided on GitHu
 
 1. Download `FlyExplorer-<version>-arm64.dmg` (or `.app.zip`) from the [Releases](https://github.com/sunrisewestern/FlyExplorer/releases) page.
 2. Drag `FlyExplorer.app` to **Applications**.
-3. Because release builds are currently ad-hoc signed rather than notarized with an Apple Developer ID, right-click `FlyExplorer.app` and choose **Open** on first launch (or clear quarantine with `xattr -cr /Applications/FlyExplorer.app`).
+3. Because release builds are not notarized with an Apple Developer ID (they are self-signed, or ad hoc signed when the release workflow has no signing certificate), right-click `FlyExplorer.app` and choose **Open** on first launch (or clear quarantine with `xattr -cr /Applications/FlyExplorer.app`).
 
 ---
 
@@ -119,7 +119,7 @@ All shortcuts can be customized in **Settings → Shortcuts**.
 - `src/mac.rs` — macOS AppKit / Foundation bindings (Liquid Glass, `NSAppearance`, native drag-out, Dock reopen, Keychain, Trash, tags)
 - `src/menu.rs` & `src/actions.rs` — Native macOS menu bar and keymap
 - `src/sftp.rs`, `src/ftp.rs`, `src/webdav.rs`, `src/smb.rs`, `src/vfs.rs`, `src/rsync.rs` — Storage backends and sync engine
-- `scripts/package-macos.sh` — Builds ad-hoc signed `dist/FlyExplorer.app` and `.dmg`
+- `scripts/package-macos.sh` — Builds `dist/FlyExplorer.app` and `.dmg`, signed with the keychain certificate named by `FLYEXPLORER_SIGN_ID` (default `Local Self-Signed`, so folder permissions survive updates), else ad hoc
 - `.github/workflows/release-macos.yml` — Automated macOS build & release asset workflow
 
 ## Third-Party Attributions
