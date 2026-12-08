@@ -546,6 +546,19 @@ impl Panes {
     }
 }
 
+/// What Quick Look was asked to show.
+struct QuickLookState {
+    /// The tab whose selection it shows.
+    uid: u64,
+    paths: Vec<String>,
+    /// The latest request's number (see `quicklook::next_token`).
+    token: u64,
+    /// The panel has been shown (until then it isn't on screen yet).
+    opened: bool,
+    /// The latest request's files are still being downloaded.
+    pending: bool,
+}
+
 pub struct Job {
     pub id: u64,
     pub title: String,
@@ -793,7 +806,8 @@ pub struct App {
     pub apps_cache: HashMap<String, Vec<crate::mac::AppInfo>>,
     /// The files in the Templates folder (File ▸ New Document).
     pub templates: crate::templates::Watch,
-    ql: Option<std::process::Child>,
+    /// The Quick Look panel: what it was asked to show, and for which tab.
+    ql: Option<QuickLookState>,
     pub ctx: egui::Context,
     pub screenshot: Option<PathBuf>,
     pub frames: u64,
@@ -2251,23 +2265,12 @@ impl App {
                         c.pb_count = crate::mac::pasteboard_write_files(&paths);
                     }
                 }
-                Msg::QuickLook { result } => match result {
-                    Ok(files) if !files.is_empty() => match crate::mac::quick_look(&files) {
-                        Ok(child) => self.ql = Some(child),
-                        Err(e) => self.show_dialog(Dialog::Message(format!("Quick Look couldn't start.\n\n{e}"))),
-                    },
-                    Ok(_) => {}
-                    Err(e) => self.show_dialog(Dialog::Message(format!("Quick Look couldn't get the file.\n\n{e}"))),
-                },
+                Msg::QuickLook { token, result } => self.quick_look_answer(token, result),
             }
         }
         // finished activities disappear after a few seconds
         self.jobs.retain(|j| !(matches!(j.finished, Some(Ok(()))) && j.started.elapsed().as_secs() > 4));
-        if let Some(c) = &mut self.ql {
-            if let Ok(Some(_)) = c.try_wait() {
-                self.ql = None;
-            }
-        }
+        self.quick_look_follow();
         if self.settings_dirty.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(false) {
             self.settings.save();
             self.settings_dirty = None;
@@ -2660,6 +2663,29 @@ impl App {
 
     // -------------------------------------------------------------- keyboard
 
+    /// Moves the cursor `step` places through `shown` (the listed entries' indexes),
+    /// selecting the item it lands on (adding it to the selection when `extend`).
+    fn step_cursor(&mut self, a: usize, shown: &[usize], step: isize, extend: bool) {
+        if step == 0 || shown.is_empty() {
+            return;
+        }
+        let p = &mut self.panes[a];
+        let pos = p.cursor.and_then(|c| shown.iter().position(|&i| i == c));
+        let next = match pos {
+            None => 0,
+            Some(x) => (x as isize + step).clamp(0, shown.len() as isize - 1) as usize,
+        };
+        let idx = shown[next];
+        if extend {
+            p.selected.insert(p.entries[idx].name.clone());
+        } else {
+            p.selected = [p.entries[idx].name.clone()].into_iter().collect();
+            p.anchor = Some(idx);
+        }
+        p.cursor = Some(idx);
+        p.scroll_to_cursor = true;
+    }
+
     pub fn keys(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() || self.inline_edit.is_some() || ctx.memory(|m| m.focused().is_some()) {
             return;
@@ -2756,21 +2782,7 @@ impl App {
             }
         };
         if step != 0 && !shown.is_empty() {
-            let p = &mut self.panes[a];
-            let pos = p.cursor.and_then(|c| shown.iter().position(|&i| i == c));
-            let next = match pos {
-                None => 0,
-                Some(x) => (x as isize + step).clamp(0, shown.len() as isize - 1) as usize,
-            };
-            let idx = shown[next];
-            if mods.shift {
-                p.selected.insert(p.entries[idx].name.clone());
-            } else {
-                p.selected = [p.entries[idx].name.clone()].into_iter().collect();
-                p.anchor = Some(idx);
-            }
-            p.cursor = Some(idx);
-            p.scroll_to_cursor = true;
+            self.step_cursor(a, &shown, step, mods.shift);
             return;
         }
         // type the start of a name to jump to it
@@ -3049,22 +3061,138 @@ impl App {
         });
     }
 
+    /// Opens Quick Look on the selected items, or closes it.
     pub fn quick_look(&mut self) {
-        if let Some(mut c) = self.ql.take() {
-            let _ = c.kill();
+        if crate::quicklook::is_open() {
+            crate::quicklook::close();
+            self.ql = None;
             return;
         }
+        // asked again while the files are still coming: that cancels it
+        if self.ql.take().is_some_and(|state| !state.opened) {
+            return;
+        }
+        self.quick_look_request(false);
+    }
+
+    /// What Quick Look shows for the active tab: its selected items (on a server, its
+    /// selected files: folders there aren't downloaded).
+    fn quick_look_paths(&self) -> Vec<String> {
+        let p = &self.panes[self.active];
+        let remote = p.is_remote();
+        p.target_items().into_iter().filter(|item| !(remote && item.is_dir)).map(|item| item.path).collect()
+    }
+
+    /// Asks for the active tab's selected items in Quick Look (downloaded first from a server).
+    fn quick_look_request(&mut self, opened: bool) {
         let a = self.active;
-        let paths: Vec<String> = self.panes[a].target_items().into_iter().map(|i| i.path).collect();
+        let paths = self.quick_look_paths();
         if paths.is_empty() {
+            if opened {
+                crate::quicklook::close();
+            }
+            self.ql = None;
+            return;
+        }
+        let token = crate::quicklook::next_token();
+        self.ql = Some(QuickLookState { uid: self.panes[a].uid, paths: paths.clone(), token, opened, pending: true });
+        if let Some(files) = self.panes[a].local_paths_now(&paths) {
+            self.quick_look_answer(token, Ok(files));
             return;
         }
         let (conn, tx, ctx) = (self.panes[a].conn.clone(), self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let result = local_copies(&conn, &paths);
-            let _ = tx.send(Msg::QuickLook { result });
+            let _ = tx.send(Msg::QuickLook { token, result });
             ctx.request_repaint();
         });
+    }
+
+    /// The files for Quick Look request `token` are ready (or couldn't be had).
+    fn quick_look_answer(&mut self, token: u64, result: Res<Vec<PathBuf>>) {
+        // a later request, or none (closed meanwhile): this answer is out of date
+        let Some(state) = self.ql.as_mut().filter(|state| state.token == token) else { return };
+        state.pending = false;
+        let opened = state.opened;
+        if opened && !crate::quicklook::is_open() {
+            // closed in the panel before the files came: leave it closed
+            self.ql = None;
+            return;
+        }
+        match result {
+            Ok(files) if !files.is_empty() => match crate::quicklook::show(&files, token, &self.ctx) {
+                Ok(()) => {
+                    if let Some(state) = &mut self.ql {
+                        state.opened = true;
+                    }
+                }
+                Err(e) => {
+                    self.ql = None;
+                    self.show_dialog(Dialog::Message(format!("Quick Look couldn't start.\n\n{e}")));
+                }
+            },
+            Ok(_) => {
+                if !opened {
+                    self.ql = None;
+                }
+            }
+            Err(e) => {
+                if !opened {
+                    self.ql = None;
+                }
+                self.show_dialog(Dialog::Message(format!("Quick Look couldn't get the file.\n\n{e}")));
+            }
+        }
+    }
+
+    /// While Quick Look is open: arrow keys pressed in it move the selection, and the
+    /// panel follows the selection, however it changed.
+    fn quick_look_follow(&mut self) {
+        let Some(state) = &self.ql else { return };
+        if !state.opened {
+            return;
+        }
+        // another window showed its files since: the panel is that window's now
+        if crate::quicklook::shown_token() > state.token {
+            self.ql = None;
+            return;
+        }
+        if !crate::quicklook::is_open() {
+            // AppKit hides it while the app is in the background; otherwise it was closed
+            if crate::quicklook::app_active() {
+                self.ql = None;
+            }
+            return;
+        }
+        let in_flight = state.pending;
+        let arrows = crate::quicklook::take_arrows();
+        let a = self.active;
+        let icons = self.panes[a].view == ViewMode::Icons;
+        crate::quicklook::set_side_keys(icons);
+        // a question or a rename is open: the selection stays as it is
+        if !arrows.is_empty() && self.dialog.is_none() && self.inline_edit.is_none() {
+            let shown = self.panes[a].visible(self.show_hidden(), &self.filter);
+            let cols = self.panes[a].grid_cols.max(1) as isize;
+            for arrow in arrows {
+                use crate::quicklook::Arrow;
+                let step = match (arrow, icons) {
+                    (Arrow::Up, true) => -cols,
+                    (Arrow::Down, true) => cols,
+                    (Arrow::Up, false) => -1,
+                    (Arrow::Down, false) => 1,
+                    (Arrow::Left, true) => -1,
+                    (Arrow::Right, true) => 1,
+                    (Arrow::Left | Arrow::Right, false) => 0,
+                };
+                self.step_cursor(a, &shown, step, false);
+            }
+        }
+        let paths = self.quick_look_paths();
+        let moved = self.ql.as_ref().is_some_and(|s| s.uid != self.panes[a].uid || s.paths != paths);
+        // one download at a time from a server: the latest selection is asked for after it
+        if moved && !in_flight {
+            self.quick_look_request(true);
+        }
     }
 
     // -------------------------------------------------------------- panes
@@ -3461,6 +3589,10 @@ impl App {
 
     pub fn enabled(&self, action: Action) -> bool {
         use Action::*;
+        // whatever is selected, an open Quick Look can be closed
+        if matches!(action, QuickLook) && crate::quicklook::is_open() {
+            return true;
+        }
         let p = &self.panes[self.active];
         if p.blank {
             // an empty panel: only what makes or finds a tab
@@ -4243,23 +4375,6 @@ impl AppHost {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sync_browsing_paths() {
-        assert_eq!(synced_path("/a", "/a/b/c", "/x").as_deref(), Some("/x/b/c"));
-        assert_eq!(synced_path("/a/b/c", "/a", "/x/y/z").as_deref(), Some("/x"));
-        assert_eq!(synced_path("/", "/etc", "/srv").as_deref(), Some("/srv/etc"));
-        assert_eq!(synced_path("/a", "/b", "/x"), None);
-        assert_eq!(synced_path("/a/b", "/a", "/").as_deref(), None);
-    }
-
-    #[test]
-    fn typed_paths() {
-        assert_eq!(resolve_path("~/Documents", "/x", "/Users/me"), "/Users/me/Documents");
-        assert_eq!(resolve_path("../b/./c", "/x/a", "/h"), "/x/b/c");
-        assert_eq!(resolve_path("/", "/x", "/h"), "/");
-        assert_eq!(resolve_path("sub", "/x", "/h"), "/x/sub");
-    }
-
     fn run_work(work: Work) -> (Res<()>, Output) {
         let (tx, rx) = std::sync::mpsc::channel();
         let retry = jobs::Retry { tries: 0, delay: std::time::Duration::ZERO };
@@ -4323,6 +4438,23 @@ mod tests {
         assert!(plain.exists() && !crate::mac::is_locked(&plain));
         crate::mac::set_locked(&locked, false).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_browsing_paths() {
+        assert_eq!(synced_path("/a", "/a/b/c", "/x").as_deref(), Some("/x/b/c"));
+        assert_eq!(synced_path("/a/b/c", "/a", "/x/y/z").as_deref(), Some("/x"));
+        assert_eq!(synced_path("/", "/etc", "/srv").as_deref(), Some("/srv/etc"));
+        assert_eq!(synced_path("/a", "/b", "/x"), None);
+        assert_eq!(synced_path("/a/b", "/a", "/").as_deref(), None);
+    }
+
+    #[test]
+    fn typed_paths() {
+        assert_eq!(resolve_path("~/Documents", "/x", "/Users/me"), "/Users/me/Documents");
+        assert_eq!(resolve_path("../b/./c", "/x/a", "/h"), "/x/b/c");
+        assert_eq!(resolve_path("/", "/x", "/h"), "/");
+        assert_eq!(resolve_path("sub", "/x", "/h"), "/x/sub");
     }
 
     #[test]

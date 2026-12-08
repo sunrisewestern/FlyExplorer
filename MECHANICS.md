@@ -222,8 +222,10 @@ sets itself wins.
 
 ## File tools
 
-- Quick Look is macOS's own (`qlmanage -p`); remote files are downloaded to a temporary folder
-  first.
+- Quick Look is macOS's own panel (`QLPreviewPanel`), shown inside the app; remote files are
+  downloaded to a temporary folder first. While it is open, ↑/↓ (and ←/→ in Icons view, when
+  one item is shown) move the selection and the panel shows the new item; it follows the
+  selection however it changes. Space, ⌘Y or Esc close it.
 - Get Info on this Mac and mounted shares opens Finder's own Info window (Finder asks once
   for permission to be controlled). Permissions… (⌥⌘I), and Get Info on servers, shows kind, size, place, link target, dates, permissions (owner/group/everyone ×
   read/write/execute, or a number like 644) and owner/group. Changing them works on this

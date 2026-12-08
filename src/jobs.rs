@@ -39,7 +39,8 @@ pub enum Msg {
     Found { search: u64, items: Vec<(String, Entry)>, done: bool },
     SyncPlan { token: u64, result: Res<Vec<crate::sync::Action>> },
     InfoLoaded { token: u64, result: Res<Vec<(String, Info)>> },
-    QuickLook { result: Res<Vec<PathBuf>> },
+    /// Files for Quick Look; `token` is the request's number, to drop late answers.
+    QuickLook { token: u64, result: Res<Vec<PathBuf>> },
     /// Where copied items on a mounted share are on this Mac, for the system clipboard.
     ClipPaths { token: u64, paths: Vec<PathBuf> },
 }

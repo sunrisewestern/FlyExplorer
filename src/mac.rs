@@ -10,7 +10,7 @@ use core_foundation_sys::base::{Boolean, CFTypeRef};
 use core_foundation_sys::error::CFErrorRef;
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 
 // ------------------------------------------------------------------ Objective-C, just enough
 
@@ -521,17 +521,6 @@ pub fn open_with(app: Option<&Path>, files: &[PathBuf]) -> Res<()> {
 }
 
 // ------------------------------------------------------------------ Quick Look, Finder, Terminal
-
-/// Shows macOS's own Quick Look preview of the files. Returns the preview process.
-pub fn quick_look(files: &[PathBuf]) -> Res<Child> {
-    Command::new("/usr/bin/qlmanage")
-        .arg("-p")
-        .args(files)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())
-}
 
 pub fn reveal_in_finder(p: &Path) -> Res<()> {
     Command::new("/usr/bin/open").arg("-R").arg(p).status().map_err(|e| e.to_string())?;

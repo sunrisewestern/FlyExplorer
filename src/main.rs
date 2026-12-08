@@ -10,6 +10,7 @@ mod ftp;
 mod jobs;
 mod mac;
 mod menu;
+mod quicklook;
 mod rename;
 mod rsync;
 mod settings;
