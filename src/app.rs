@@ -791,6 +791,13 @@ pub struct App {
     settings_dirty: Option<Instant>,
     pub session_dirty: Option<Instant>,
     pub workspaces: Vec<Workspace>,
+    /// The workspace this window opened or saved last; it names the window until another
+    /// workspace is opened or it is deleted, however the tabs change meanwhile.
+    pub workspace: Option<String>,
+    /// Workspaces renamed in this window (old name, new name), for the other windows.
+    pub workspace_renames: Vec<(String, String)>,
+    /// The window title last sent to macOS.
+    pub title_sent: String,
     pub filter: String,
     pub sync_browsing: bool,
     pub jobs: Vec<Job>,
@@ -949,6 +956,9 @@ impl App {
             settings_dirty: None,
             session_dirty: None,
             workspaces: settings::load_workspaces(),
+            workspace: None,
+            workspace_renames: Vec::new(),
+            title_sent: String::new(),
             filter: String::new(),
             sync_browsing: false,
             jobs: Vec::new(),
@@ -1065,6 +1075,7 @@ impl App {
             pos: self.win_pos,
             size: Some(self.win_size),
             maximized: self.win_maximized,
+            workspace: self.workspace.clone(),
         }
     }
 
@@ -1080,6 +1091,7 @@ impl App {
             let ws = Workspace { name: String::new(), sides: w.sides.clone(), current: w.current, active: w.active };
             self.open_workspace(&ws);
         }
+        self.workspace = w.workspace.clone();
     }
 
     pub fn save_session(&self) {
@@ -3594,7 +3606,26 @@ impl App {
         }
     }
 
+    /// The window's title, for Mission Control, ⌘` and the Window menu: the workspace it
+    /// has open, else the current tab of the active pane.
+    pub fn window_title(&mut self) -> String {
+        if let Some(name) = &self.workspace {
+            if self.workspaces.iter().any(|w| &w.name == name) {
+                return name.clone();
+            }
+            self.workspace = None;
+            self.session_changed();
+        }
+        self.panes[self.active].tab_name()
+    }
+
     pub fn open_workspace(&mut self, ws: &Workspace) {
+        if !ws.name.is_empty() {
+            self.workspace = Some(ws.name.clone());
+            self.session_changed();
+        } else {
+            self.workspace = None;
+        }
         let mut pending = Vec::new();
         for side in 0..2 {
             let mut tabs = Vec::new();
@@ -4376,7 +4407,39 @@ impl AppHost {
         });
     }
 
+    /// Gives every window its title (see `App::window_title`). Runs after `sync_shared`, so
+    /// a rename or delete in one window reaches the others in the same frame.
+    pub fn refresh_titles(&mut self, ctx: &egui::Context) {
+        if self.root_visible {
+            let title = self.root.window_title();
+            if title != self.root.title_sent {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Title(title.clone()));
+                self.root.title_sent = title;
+            }
+        }
+        for (_, win) in &mut self.extras {
+            let title = win.window_title();
+            if title != win.title_sent {
+                // an extra window takes its title from its ViewportBuilder on the next frame
+                win.title_sent = title;
+                ctx.request_repaint();
+            }
+        }
+    }
+
     pub fn sync_shared(&mut self) {
+        let mut renames = std::mem::take(&mut self.root.workspace_renames);
+        for (_, a) in &mut self.extras {
+            renames.append(&mut a.workspace_renames);
+        }
+        for (old, new) in &renames {
+            for a in std::iter::once(&mut self.root).chain(self.extras.iter_mut().map(|(_, a)| a)) {
+                if a.workspace.as_ref() == Some(old) {
+                    a.workspace = Some(new.clone());
+                    a.session_changed();
+                }
+            }
+        }
         let mut src_rev = self.last_shared_rev;
         let mut src_idx: Option<usize> = None;
         if self.root.shared_rev > src_rev {

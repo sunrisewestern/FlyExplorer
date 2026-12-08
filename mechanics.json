@@ -72,6 +72,7 @@
     {"name": "tab dragging", "group": "browsing", "value": "reorder within a pane; drop on the other pane's tabs or body to move; pinned tabs stay first", "estimated": true},
     {"name": "toolbar", "group": "look", "value": "customizable buttons in groups (settings.json 'toolbar'); default view, layout | new folder, info, trash, terminal, connect | hidden, mirror, sync", "estimated": true},
     {"name": "templates folder", "group": "files", "value": "~/Library/Application Support/FlyExplorer/Templates; every file in it is a New Document entry; starts with blank Word, Excel and PowerPoint files; Save as Template copies files into it", "estimated": true},
-    {"name": "new from template naming", "group": "files", "value": "'untitled.<template extension>', then 'untitled 2.<ext>' …", "estimated": true}
+    {"name": "new from template naming", "group": "files", "value": "'untitled.<template extension>', then 'untitled 2.<ext>' …", "estimated": true},
+    {"name": "window title", "group": "look", "value": "the workspace the window opened or saved last (kept while tabs change, until another is opened or it is deleted), else the active pane's current tab; hidden on the window, shown in Mission Control and the Window menu", "estimated": true}
   ]
 }

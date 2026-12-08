@@ -1434,8 +1434,11 @@ impl App {
                 }
                 Do::UpdateWorkspace(i) => {
                     if let Some(name) = self.workspaces.get(i).map(|w| w.name.clone()) {
-                        let ws = self.current_workspace(name);
+                        let ws = self.current_workspace(name.clone());
                         self.workspaces[i] = ws;
+                        self.workspace = Some(name);
+                        self.session_changed();
+                        self.shared_rev += 1;
                         crate::settings::save_workspaces(&self.workspaces);
                     }
                 }
@@ -3852,6 +3855,7 @@ impl eframe::App for crate::app::AppHost {
                     promoted.closed = std::mem::take(&mut self.root.closed);
                     promoted.is_secondary = false;
                     promoted.managed_by_host = true;
+                    promoted.title_sent.clear();
                     self.root = promoted;
                     self.pending_root_geom = Some((self.root.win_pos, self.root.win_size, self.root.win_maximized));
                     self.focused = 0;
@@ -3873,8 +3877,11 @@ impl eframe::App for crate::app::AppHost {
         let mut focused_override = None;
         let mut new_win_from_extra = false;
         for (idx, (vp_id, win)) in self.extras.iter_mut().enumerate() {
+            if win.title_sent.is_empty() {
+                win.title_sent = win.window_title();
+            }
             let mut builder = egui::ViewportBuilder::default()
-                .with_title("FlyExplorer")
+                .with_title(win.title_sent.clone())
                 .with_inner_size(win.win_size)
                 .with_min_inner_size([820.0, 480.0])
                 .with_fullsize_content_view(true)
@@ -3938,6 +3945,7 @@ impl eframe::App for crate::app::AppHost {
         }
 
         self.sync_shared();
+        self.refresh_titles(&ctx);
         if self.root.session_dirty.take().is_some() || self.extras.iter_mut().any(|(_, a)| a.session_dirty.take().is_some()) {
             self.session_dirty.get_or_insert_with(std::time::Instant::now);
         }

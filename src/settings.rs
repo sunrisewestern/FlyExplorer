@@ -364,6 +364,9 @@ pub struct WindowSession {
     pub size: Option<[f32; 2]>,
     #[serde(default)]
     pub maximized: bool,
+    /// The workspace the window had open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -389,6 +392,7 @@ impl Session {
                 pos: None,
                 size: None,
                 maximized: false,
+                workspace: None,
             }];
         }
         Vec::new()
@@ -454,6 +458,7 @@ mod tests {
                     pos: Some([120.0, 80.0]),
                     size: Some([1400.0, 900.0]),
                     maximized: false,
+                    workspace: Some("Work".into()),
                 },
                 WindowSession {
                     sides: [vec![WsTab { server: None, path: "/Users".into(), pinned: false, view: ViewMode::Icons }], vec![]],
@@ -462,6 +467,7 @@ mod tests {
                     pos: Some([180.0, 140.0]),
                     size: Some([1100.0, 700.0]),
                     maximized: true,
+                    workspace: None,
                 },
             ],
             ..Default::default()
@@ -473,6 +479,8 @@ mod tests {
         assert_eq!(list[0].pos, Some([120.0, 80.0]));
         assert_eq!(list[0].size, Some([1400.0, 900.0]));
         assert!(!list[0].maximized);
+        assert_eq!(list[0].workspace.as_deref(), Some("Work"));
+        assert_eq!(list[1].workspace, None);
         assert_eq!(list[1].sides[0][0].path, "/Users");
         assert_eq!(list[1].pos, Some([180.0, 140.0]));
         assert_eq!(list[1].size, Some([1100.0, 700.0]));

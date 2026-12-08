@@ -442,6 +442,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if *index < app.workspaces.len() {
                     app.workspaces.remove(*index);
                     crate::settings::save_workspaces(&app.workspaces);
+                    app.shared_rev += 1;
                 }
                 keep = false;
             }
@@ -769,8 +770,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             app.dialog = Some(Dialog::Message(format!("A workspace named “{t}” already exists.")));
                             return;
                         }
-                        if let Some(w) = app.workspaces.get_mut(i) {
-                            w.name = t;
+                        if let Some(w) = app.workspaces.get_mut(i).filter(|w| w.name != t) {
+                            let old = std::mem::replace(&mut w.name, t.clone());
+                            if app.workspace.as_ref() == Some(&old) {
+                                app.workspace = Some(t.clone());
+                                app.session_changed();
+                            }
+                            app.workspace_renames.push((old, t));
                         }
                         crate::settings::save_workspaces(&app.workspaces);
                     }
@@ -1735,6 +1741,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
             if ok && keep && !name.trim().is_empty() {
                 let ws: Workspace = app.current_workspace(name.trim().to_string());
+                app.workspace = Some(ws.name.clone());
+                app.session_changed();
+                app.shared_rev += 1;
                 if let Some(w) = app.workspaces.iter_mut().find(|w| w.name == ws.name) {
                     *w = ws;
                 } else {

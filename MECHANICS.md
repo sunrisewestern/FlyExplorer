@@ -158,6 +158,11 @@ sets itself wins.
 - Workspaces save both panes with all their tabs (place, server favorite, view, pinned) and
   which pane was active; opening one reconnects server tabs with the Keychain password. They
   are listed in the sidebar and the Workspaces menu.
+- Window titles (hidden on the window itself; shown in Mission Control, the Window menu and
+  the Dock menu): a window that opened, saved or updated a workspace is named after it, however
+  its tabs change afterwards, until it opens another workspace or the workspace is deleted
+  (renaming it renames the window). Any other window is named after the current tab of the
+  active pane, like Finder. The name is kept with the window when tabs are reopened at launch.
 - Open in Terminal: iTerm gets a new tab in its front window (a new window when it has none
   open); other terminal apps get a new window.
 
