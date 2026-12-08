@@ -566,7 +566,10 @@ pub struct Job {
 /// How a finished job becomes an undo step.
 enum Record {
     Transfer { kind: Kind, src: Conn, src_dir: String, dst: Conn, dst_dir: String, dst_local: bool, dst_title: String, items: Vec<Item>, label: String },
-    Trash { label: String },
+    /// Move to Trash; `conn` is where the items are, to ask about locked ones afterwards.
+    /// The undo label names what actually went to the Trash. With `unlock` the items were
+    /// locked: undo locks them again.
+    Trash { conn: Conn, unlock: bool },
     Fixed(UndoEntry),
     /// Running an undo (true) or redo (false) step; it moves to the other list when done.
     Replay(UndoEntry, bool),
@@ -720,6 +723,8 @@ pub enum Dialog {
     },
     ConfirmDelete { items: Vec<Item> },
     ConfirmEmptyTrash,
+    /// Move to Trash left these locked items alone: move them anyway?
+    ConfirmTrashLocked { conn: Conn, items: Vec<Item> },
     ConfirmRemoveServer { fav: Favorite },
     ConfirmDeleteWorkspace { index: usize },
     CustomizeToolbar { items: Vec<String>, drag: Option<ToolbarDrag> },
@@ -2010,9 +2015,15 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let what = Self::what(&items);
         let conn = self.panes[side].conn.clone();
-        self.run(format!("Moving {what} to the Trash"), Work::Trash { conn, items }, true, Some(Record::Trash { label: format!("Move to Trash of {what}") }), None);
+        self.trash_items(conn, items, false);
+    }
+
+    /// Moves items to the Trash; locked ones are asked about afterwards, unless `unlock`.
+    pub fn trash_items(&mut self, conn: Conn, items: Vec<Item>, unlock: bool) {
+        let what = Self::what(&items);
+        let record = Record::Trash { conn: conn.clone(), unlock };
+        self.run(format!("Moving {what} to the Trash"), Work::Trash { conn, items, unlock }, true, Some(record), None);
     }
 
     pub fn delete_now(&mut self, side: usize, items: Vec<Item>) {
@@ -2091,14 +2102,26 @@ impl App {
         match record {
             Record::Fixed(e) => ok.then_some((e, None)),
             Record::Replay(e, was_undo) => ok.then_some((e, Some(was_undo))),
-            Record::Trash { label } => {
-                if output.trashed.is_empty() {
-                    return None;
-                }
+            Record::Trash { unlock, .. } => {
+                let what = match output.trashed.as_slice() {
+                    [] => return None,
+                    [(orig, _)] => format!("“{}”", vfs::file_name(orig)),
+                    many => format!("{} items", many.len()),
+                };
                 let lc = local_conn();
-                let undo = output.trashed.iter().map(|(orig, t)| Op::Rename { conn: lc.clone(), from: t.clone(), to: orig.clone() }).collect();
-                let redo = output.trashed.iter().map(|(orig, t)| Op::Rename { conn: lc.clone(), from: orig.clone(), to: t.clone() }).collect();
-                Some((UndoEntry { label, undo, redo }, None))
+                let mut undo = Vec::new();
+                let mut redo = Vec::new();
+                for (orig, t) in &output.trashed {
+                    if unlock {
+                        // unlocked to go to the Trash: locked again when put back
+                        undo.push(Op::RenameLocked { conn: lc.clone(), from: t.clone(), to: orig.clone(), lock_after: true });
+                        redo.push(Op::RenameLocked { conn: lc.clone(), from: orig.clone(), to: t.clone(), lock_after: false });
+                    } else {
+                        undo.push(Op::Rename { conn: lc.clone(), from: t.clone(), to: orig.clone() });
+                        redo.push(Op::Rename { conn: lc.clone(), from: orig.clone(), to: t.clone() });
+                    }
+                }
+                Some((UndoEntry { label: format!("Move to Trash of {what}"), undo, redo }, None))
             }
             Record::Transfer { kind, src, src_dir, dst, dst_dir, dst_local, items, label, .. } => {
                 if output.created.is_empty() {
@@ -2373,6 +2396,13 @@ impl App {
         }
         let record = self.jobs[pos].record.take();
         let select = self.jobs[pos].select.take();
+        // locked items were left where they were: ask whether to move them anyway
+        if let Some(Record::Trash { conn, .. }) = &record
+            && !stopped
+            && !output.locked.is_empty()
+        {
+            self.show_dialog(Dialog::ConfirmTrashLocked { conn: conn.clone(), items: output.locked.clone() });
+        }
         self.jobs[pos].finished = Some(result);
         self.jobs[pos].started = Instant::now();
         if self.jobs[pos].quiet && ok {
@@ -4228,6 +4258,71 @@ mod tests {
         assert_eq!(resolve_path("../b/./c", "/x/a", "/h"), "/x/b/c");
         assert_eq!(resolve_path("/", "/x", "/h"), "/");
         assert_eq!(resolve_path("sub", "/x", "/h"), "/x/sub");
+    }
+
+    fn run_work(work: Work) -> (Res<()>, Output) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let retry = jobs::Retry { tries: 0, delay: std::time::Duration::ZERO };
+        jobs::spawn(1, work, retry, Arc::new(AtomicBool::new(false)), tx, egui::Context::default());
+        loop {
+            if let Msg::JobDone { result, output, .. } = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the job didn't finish") {
+                return (result, output);
+            }
+        }
+    }
+
+    #[test]
+    fn locked_trash_undo_locks_again_and_redo_unlocks() {
+        let dir = std::env::temp_dir().join(format!("flyexplorer-app-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.txt");
+        let locked = dir.join("locked.txt");
+        std::fs::write(&plain, b"plain").unwrap();
+        std::fs::write(&locked, b"locked").unwrap();
+        crate::mac::set_locked(&locked, true).unwrap();
+        let item = |path: &std::path::Path| Item {
+            path: path.to_string_lossy().to_string(),
+            name: path.file_name().unwrap().to_string_lossy().to_string(),
+            is_dir: false,
+            size: None,
+            modified: None,
+            to_name: None,
+        };
+        let conn = local_conn();
+
+        // the label names what went to the Trash, not what was selected
+        let (result, first) = run_work(Work::Trash { conn: conn.clone(), items: vec![item(&plain), item(&locked)], unlock: false });
+        result.unwrap();
+        let (plain_entry, _) = App::entry_for(Record::Trash { conn: conn.clone(), unlock: false }, &first, true).unwrap();
+        assert_eq!(plain_entry.label, "Move to Trash of “plain.txt”");
+
+        let (result, second) = run_work(Work::Trash { conn: conn.clone(), items: first.locked.clone(), unlock: true });
+        result.unwrap();
+        let (locked_entry, _) = App::entry_for(Record::Trash { conn: conn.clone(), unlock: true }, &second, true).unwrap();
+        assert_eq!(locked_entry.label, "Move to Trash of “locked.txt”");
+
+        // undo puts it back locked; redo unlocks it into the Trash; undo again locks it
+        run_work(Work::Ops(locked_entry.undo.clone())).0.unwrap();
+        assert!(locked.exists() && crate::mac::is_locked(&locked));
+        run_work(Work::Ops(locked_entry.redo.clone())).0.unwrap();
+        assert!(!locked.exists());
+        run_work(Work::Ops(locked_entry.undo.clone())).0.unwrap();
+        assert!(crate::mac::is_locked(&locked));
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "locked");
+
+        // a redo that can't move it leaves it where it is, locked
+        let in_trash = std::path::PathBuf::from(&second.trashed[0].1);
+        std::fs::create_dir(&in_trash).unwrap();
+        std::fs::write(in_trash.join("blocker"), b"x").unwrap();
+        assert!(run_work(Work::Ops(locked_entry.redo.clone())).0.is_err());
+        assert!(locked.exists() && crate::mac::is_locked(&locked));
+        std::fs::remove_dir_all(&in_trash).unwrap();
+
+        run_work(Work::Ops(plain_entry.undo)).0.unwrap();
+        assert!(plain.exists() && !crate::mac::is_locked(&plain));
+        crate::mac::set_locked(&locked, false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

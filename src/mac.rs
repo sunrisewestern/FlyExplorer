@@ -72,9 +72,263 @@ fn cf_error_text(err: CFErrorRef) -> String {
     }
 }
 
+/// Cocoa's NSFeatureUnsupportedError: `trashItemAtURL` gives it when the volume has no
+/// Trash, and also for cloud-only (dataless) items of OneDrive and other File Providers.
+const FEATURE_UNSUPPORTED: isize = 3328;
+/// Cocoa's NSFileWriteNoPermissionError: what `trashItemAtURL` gives for a locked item.
+const NO_PERMISSION: isize = 513;
+/// A cloud-only file or folder whose contents haven't been downloaded (`SF_DATALESS`).
+const SF_DATALESS: u32 = 0x4000_0000;
+/// Flags the kernel makes up and never takes back through chflags (`SF_SYNTHETIC`,
+/// which holds `SF_DATALESS`).
+const SF_SYNTHETIC: u32 = 0xC000_0000;
+/// The user's own "locked" flag, the one Finder's Get Info sets (`UF_IMMUTABLE`).
+const UF_IMMUTABLE: u32 = 0x0000_0002;
+
+/// Why `trashItemAtURL` refused an item.
+#[derive(Debug)]
+pub struct TrashError {
+    pub domain: String,
+    pub code: isize,
+    pub text: String,
+}
+
+impl TrashError {
+    fn plain(text: String) -> Self {
+        TrashError { domain: String::new(), code: 0, text }
+    }
+
+    fn is_feature_unsupported(&self) -> bool {
+        self.domain == "NSCocoaErrorDomain" && self.code == FEATURE_UNSUPPORTED
+    }
+
+    /// Refused for lack of permission (NSFileWriteNoPermissionError), as for a locked item.
+    pub fn is_no_permission(&self) -> bool {
+        self.domain == "NSCocoaErrorDomain" && self.code == NO_PERMISSION
+    }
+}
+
+impl From<String> for TrashError {
+    fn from(text: String) -> Self {
+        TrashError::plain(text)
+    }
+}
+
+impl From<TrashError> for String {
+    fn from(e: TrashError) -> Self {
+        e.text
+    }
+}
+
+/// What a walk found only in the cloud.
+#[derive(Default)]
+struct CloudOnly {
+    /// Cloud-only files and their sizes.
+    files: Vec<(PathBuf, u64)>,
+    links: Vec<PathBuf>,
+    /// A cloud-only folder was listed, which fetched its listing.
+    folders: bool,
+}
+
+/// What `trash_with` is about to do, so it can be shown or stopped.
+pub enum Visit {
+    /// Looking through a folder for cloud-only items.
+    Folder,
+    /// Downloading a cloud-only item of this many bytes.
+    Download(u64),
+    /// About to move the item to the Trash, now that it is downloaded.
+    Retry,
+}
+
 /// Moves an item to the Trash the way Finder does. Returns where it ended up.
+/// A cloud-only item is downloaded first, when the disk has room for it. `on_visit` is told
+/// what is about to happen, and can stop the work by returning an error.
+pub fn trash_with(p: &Path, on_visit: &mut dyn FnMut(&Path, Visit) -> Res<()>) -> Result<PathBuf, TrashError> {
+    let first = match trash_once(p) {
+        Ok(t) => return Ok(t),
+        Err(e) => e,
+    };
+    // refused on a disk that has a Trash: perhaps for cloud-only contents
+    if !(first.is_feature_unsupported() && has_trash_volume(p)) {
+        return Err(first);
+    }
+    let mut cloud = CloudOnly::default();
+    find_cloud_only(p, on_visit, &mut cloud)?;
+    if cloud.files.is_empty() && cloud.links.is_empty() && !cloud.folders {
+        return Err(first);
+    }
+    let needed: u64 = cloud.files.iter().map(|(_, size)| size).sum();
+    if let Some(free) = free_space(holding_folder(p))
+        && needed > free
+    {
+        return Err(TrashError::plain(format!(
+            "it is only in the cloud, and macOS can't put it in the Trash before it is downloaded: that needs {}, but the disk has {} free",
+            crate::ui::human_size(needed),
+            crate::ui::human_size(free)
+        )));
+    }
+    for (file, size) in &cloud.files {
+        on_visit(file, Visit::Download(*size))?;
+        download_file(file)?;
+    }
+    for link in &cloud.links {
+        on_visit(link, Visit::Download(0))?;
+        // reading a cloud-only link fetches it
+        std::fs::read_link(link).map_err(|e| format!("couldn't download “{}” from the cloud: {e}", file_name_of(link)))?;
+    }
+    // a Stop during the last download still counts
+    on_visit(p, Visit::Retry)?;
+    trash_once(p)
+}
+
+/// Moves an item to the Trash, downloading it first if it is only in the cloud.
+#[cfg(test)]
 pub fn trash(p: &Path) -> Res<PathBuf> {
-    let url = file_url(p).ok_or_else(|| format!("Bad path {}", p.display()))?;
+    trash_with(p, &mut |_, _| Ok(())).map_err(String::from)
+}
+
+/// Whether Finder's "Locked" is on for the item itself (not for what is inside it).
+pub fn is_locked(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| locked_in(&m))
+}
+
+/// Whether Finder's "Locked" is on, from metadata already read.
+pub fn locked_in(m: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    m.st_flags() & UF_IMMUTABLE != 0
+}
+
+/// Turns Finder's "Locked" on or off for the item itself; its other flags stay as they are.
+pub fn set_locked(p: &Path, locked: bool) -> Res<()> {
+    use std::os::macos::fs::MetadataExt;
+    use std::os::unix::ffi::OsStrExt;
+    let current = std::fs::symlink_metadata(p).map_err(|e| e.to_string())?.st_flags() & !SF_SYNTHETIC;
+    let flags = if locked { current | UF_IMMUTABLE } else { current & !UF_IMMUTABLE };
+    if flags == current {
+        return Ok(());
+    }
+    let c_path = CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    if unsafe { libc::lchflags(c_path.as_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+fn is_dataless(m: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    m.st_flags() & SF_DATALESS != 0
+}
+
+/// Notes what in `p` is only in the cloud. Entries on this Mac that can't be read are
+/// passed over (`trashItemAtURL` has the last word on them); a cloud-only folder that can't
+/// be listed is an error, since it can't be downloaded. Links are never followed.
+fn find_cloud_only(p: &Path, on_visit: &mut dyn FnMut(&Path, Visit) -> Res<()>, cloud: &mut CloudOnly) -> Res<()> {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return Ok(()) };
+    if m.file_type().is_symlink() {
+        if is_dataless(&m) {
+            cloud.links.push(p.to_path_buf());
+        }
+    } else if m.is_dir() {
+        on_visit(p, Visit::Folder)?;
+        // listing a cloud-only folder fetches its listing, page by page
+        let cloud_folder = is_dataless(&m);
+        let fail = |e: std::io::Error| format!("couldn't download “{}” from the cloud: {e}", file_name_of(p));
+        let list = match std::fs::read_dir(p) {
+            Ok(list) => list,
+            Err(e) if cloud_folder => return Err(fail(e)),
+            Err(_) => return Ok(()),
+        };
+        for entry in list {
+            match entry {
+                Ok(entry) => find_cloud_only(&entry.path(), on_visit, cloud)?,
+                Err(e) if cloud_folder => return Err(fail(e)),
+                Err(_) => {}
+            }
+        }
+        cloud.folders |= cloud_folder;
+    } else if m.is_file() && is_dataless(&m) {
+        cloud.files.push((p.to_path_buf(), m.len()));
+    }
+    Ok(())
+}
+
+/// Reading a cloud-only file makes its File Provider fetch the whole file.
+fn download_file(p: &Path) -> Res<()> {
+    use std::io::Read;
+    let fail = |e: std::io::Error| format!("couldn't download “{}” from the cloud: {e}", file_name_of(p));
+    let mut file = std::fs::File::open(p).map_err(fail)?;
+    let mut byte = [0u8; 1];
+    loop {
+        match file.read(&mut byte) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(fail(e)),
+            Ok(_) => return Ok(()),
+        }
+    }
+}
+
+fn file_name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+}
+
+/// Where to ask about `p`'s disk: `p` itself, or the folder holding it when `p` is a link
+/// (so the link isn't followed).
+fn holding_folder(p: &Path) -> &Path {
+    let is_link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link {
+        return p;
+    }
+    p.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(p)
+}
+
+/// Whether `p` is on a writable Mac disk (APFS or HFS+), where there is always a Trash.
+fn has_trash_volume(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(holding_folder(p).as_os_str().as_bytes()) else { return false };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    if st.f_flags & libc::MNT_RDONLY as u32 != 0 {
+        return false;
+    }
+    let kind = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) };
+    matches!(kind.to_bytes(), b"apfs" | b"hfs")
+}
+
+/// Reads an NSError: its domain and code, and its message with the codes macOS gave, so a
+/// failure can be told apart from others that read the same. Call inside an autorelease pool.
+unsafe fn ns_error(err: Id) -> TrashError {
+    unsafe {
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send_int: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
+        let send_obj: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let send_is: unsafe extern "C" fn(Id, Sel, Id) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+        let text_of = |obj: Id| -> String {
+            if obj.is_null() { String::new() } else { CFString::wrap_under_get_rule(obj as CFStringRef).to_string() }
+        };
+        let code = send_int(err, sel("code"));
+        let domain = text_of(send0(err, sel("domain")));
+        let mut text = text_of(send0(err, sel("localizedDescription")));
+        if text.is_empty() {
+            text = "The item couldn't be moved to the Trash".into();
+        }
+        let mut detail = format!("{domain} {code}");
+        let info = send0(err, sel("userInfo"));
+        if !info.is_null() {
+            let key = CFString::from_static_string("NSUnderlyingError");
+            let under = send_obj(info, sel("objectForKey:"), key.as_concrete_TypeRef() as Id);
+            if !under.is_null() && send_is(under, sel("isKindOfClass:"), class("NSError")) != 0 {
+                let under_domain = text_of(send0(under, sel("domain")));
+                detail.push_str(&format!(", underlying {under_domain} {}", send_int(under, sel("code"))));
+            }
+        }
+        TrashError { domain, code, text: format!("{text} ({detail})") }
+    }
+}
+
+fn trash_once(p: &Path) -> Result<PathBuf, TrashError> {
+    let url = file_url(p).ok_or_else(|| TrashError::plain(format!("Bad path {}", p.display())))?;
     unsafe {
         let pool = objc_autoreleasePoolPush();
         let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
@@ -90,19 +344,18 @@ pub fn trash(p: &Path) -> Res<PathBuf> {
             &mut out,
             &mut err,
         );
-        let result = if ok != 0 && !out.is_null() {
-            let u = CFURL::wrap_under_get_rule(out as CFURLRef);
-            u.to_path().ok_or_else(|| "The Trash gave back no path".to_string())
-        } else if !err.is_null() {
-            let desc = send0(err, sel("localizedDescription"));
-            let s = if desc.is_null() {
-                "unknown error".to_string()
+        // the error is only meaningful when the call says it failed
+        let moved_nowhere = || TrashError::plain("it went to the Trash, but macOS didn't say where, so Undo can't put it back".into());
+        let result = if ok != 0 {
+            if out.is_null() {
+                Err(moved_nowhere())
             } else {
-                CFString::wrap_under_get_rule(desc as CFStringRef).to_string()
-            };
-            Err(s)
+                CFURL::wrap_under_get_rule(out as CFURLRef).to_path().ok_or_else(moved_nowhere)
+            }
+        } else if !err.is_null() {
+            Err(ns_error(err))
         } else {
-            Err("The item couldn't be moved to the Trash".into())
+            Err(TrashError::plain("The item couldn't be moved to the Trash".into()))
         };
         objc_autoreleasePoolPop(pool);
         result
@@ -575,7 +828,78 @@ mod tests {
         assert!(where_.exists());
         std::fs::rename(&where_, &f).unwrap(); // put it back
         assert!(f.exists());
+        // a locked item stays put, and the message carries macOS's own codes
+        set_locked(&f, true).unwrap();
+        assert!(is_locked(&f));
+        let refused = trash(&f).unwrap_err();
+        assert!(refused.contains("NSCocoaErrorDomain 513"), "{refused}");
+        assert!(f.exists());
+        set_locked(&f, false).unwrap();
+        assert!(!is_locked(&f));
+        // locking leaves the item's other flags (here: hidden) as they were
+        let hidden = |p: &Path| {
+            use std::os::macos::fs::MetadataExt;
+            std::fs::symlink_metadata(p).unwrap().st_flags() & 0x8000 != 0
+        };
+        let c_path = CString::new(f.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::lchflags(c_path.as_ptr(), 0x8000) }, 0);
+        set_locked(&f, true).unwrap();
+        set_locked(&f, false).unwrap();
+        assert!(hidden(&f) && !is_locked(&f));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Asks the item's File Provider to drop its local copy; false until it has uploaded it.
+    fn evict(p: &Path) -> bool {
+        let url = file_url(p).unwrap();
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            let send_evict: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+            let fm = send0(class("NSFileManager"), sel("defaultManager"));
+            let mut err: Id = std::ptr::null_mut();
+            let evicted = send_evict(fm, sel("evictUbiquitousItemAtURL:error:"), url.as_concrete_TypeRef() as Id, &mut err) != 0;
+            objc_autoreleasePoolPop(pool);
+            evicted
+        }
+    }
+
+    /// Needs a OneDrive (or other File Provider) folder: run with
+    /// `FLYEXPLORER_CLOUD_DIR=<folder> cargo test cloud_only -- --ignored`.
+    /// It makes and trashes its own items there, then takes them out of the Trash.
+    #[test]
+    #[ignore]
+    fn cloud_only_items_are_downloaded_then_trashed() {
+        let cloud = PathBuf::from(std::env::var("FLYEXPLORER_CLOUD_DIR").expect("FLYEXPLORER_CLOUD_DIR"));
+        let file = cloud.join(format!("zz_flyexplorer_cloud_test_{}.txt", std::process::id()));
+        let folder = cloud.join(format!("zz_flyexplorer_cloud_test_{}", std::process::id()));
+        std::fs::write(&file, b"cloud file").unwrap();
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("sub/inner.txt"), b"inner").unwrap();
+        // wait for the upload, then make both cloud-only
+        let started = std::time::Instant::now();
+        while !(evict(&file) && evict(&folder.join("sub/inner.txt"))) {
+            assert!(started.elapsed().as_secs() < 120, "the File Provider didn't upload the test items");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        let mut cloud = CloudOnly::default();
+        find_cloud_only(&folder, &mut |_, _| Ok(()), &mut cloud).unwrap();
+        assert_eq!(cloud.files.len(), 1, "the file in the test folder is cloud-only");
+        let mut downloaded = Vec::new();
+        let mut note = |p: &Path, visit: Visit| {
+            if let Visit::Download(_) = visit {
+                downloaded.push(file_name_of(p));
+            }
+            Ok(())
+        };
+        let file_in_trash = trash_with(&file, &mut note).unwrap();
+        let folder_in_trash = trash_with(&folder, &mut note).unwrap();
+        assert!(!file.exists() && !folder.exists());
+        assert_eq!(std::fs::read_to_string(&file_in_trash).unwrap(), "cloud file");
+        assert_eq!(std::fs::read_to_string(folder_in_trash.join("sub/inner.txt")).unwrap(), "inner");
+        assert!(downloaded.len() == 2, "downloaded {downloaded:?}");
+        std::fs::remove_file(&file_in_trash).unwrap();
+        std::fs::remove_dir_all(&folder_in_trash).unwrap();
     }
 }
 

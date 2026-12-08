@@ -28,6 +28,8 @@
     {"name": "rename", "group": "controls", "value": "F2", "estimated": true},
     {"name": "connect", "group": "controls", "value": "Cmd+K", "estimated": true},
     {"name": "delete on this Mac", "group": "controls", "value": "Cmd+Backspace, Delete or F8 move to the Trash; servers: permanent, asks first", "estimated": true},
+    {"name": "locked items to the trash", "group": "controls", "value": "left alone, then one question; on yes the ones still locked are unlocked and moved; undo puts them back locked; locked items inside a folder don't hold it back", "estimated": true},
+    {"name": "cloud-only items to the trash", "group": "controls", "value": "OneDrive and other File Provider items are downloaded first, then moved; refused before downloading when the disk lacks room", "estimated": true},
     {"name": "delete now", "group": "controls", "value": "Option+Cmd+Backspace or Shift+F8, asks first", "estimated": true},
     {"name": "empty trash", "group": "controls", "value": "Shift+Cmd+Backspace, asks first, done by Finder", "estimated": true},
     {"name": "name clash choices", "group": "transfers", "value": "Ask, Replace, Skip, Keep Both, Replace if Newer", "source": "ConflictPolicy picker in TransfersView 0x1002adbf8; choice names estimated"},

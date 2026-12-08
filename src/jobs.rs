@@ -90,6 +90,9 @@ pub enum Op {
     RemoveTree { conn: Conn, path: String, is_dir: bool },
     /// Moves an item to the Trash (places on this Mac only).
     Trash { conn: Conn, path: String },
+    /// Moves a locked item: unlocked first, locked again if the move fails, and locked
+    /// where it lands with `lock_after` (places on this Mac only).
+    RenameLocked { conn: Conn, from: String, to: String, lock_after: bool },
     Symlink { conn: Conn, target: String, path: String },
     /// A Finder alias at `path` for `target` (places on this Mac only).
     Alias { conn: Conn, target: String, path: String },
@@ -105,7 +108,9 @@ pub enum Work {
     Transfer { kind: Kind, src: Conn, dst: Conn, dst_dir: String, items: Vec<Item>, policy: Policy },
     /// Deletes for good.
     Delete { conn: Conn, items: Vec<Item> },
-    Trash { conn: Conn, items: Vec<Item> },
+    /// Moves to the Trash. Locked items are left for the person to be asked about, unless
+    /// `unlock`: then they are unlocked and moved too.
+    Trash { conn: Conn, items: Vec<Item>, unlock: bool },
     Ops(Vec<Op>),
     Sync { src: Conn, dst: Conn, plan: Vec<crate::sync::Action> },
     /// Sync between this Mac and an SFTP server with rsync, falling back to the plan
@@ -140,6 +145,8 @@ pub struct Output {
     /// A transfer with the Ask policy found these names in the destination and stopped
     /// before changing anything, so the person can be asked.
     pub ask: Vec<String>,
+    /// Move to Trash left these alone because they are locked, so the person can be asked.
+    pub locked: Vec<Item>,
 }
 
 impl Op {
@@ -154,6 +161,7 @@ impl Op {
             | Op::CreateFromTemplate { conn, .. }
             | Op::RemoveTree { conn, .. }
             | Op::Trash { conn, .. }
+            | Op::RenameLocked { conn, .. }
             | Op::Symlink { conn, .. }
             | Op::Alias { conn, .. }
             | Op::SetMode { conn, .. }
@@ -211,7 +219,7 @@ pub fn spawn(id: u64, work: Work, retry: Retry, cancel: Arc<AtomicBool>, tx: Sen
                 transfer(&mut run, kind, &src, &dst, &dst_dir, &items, policy, &mut out, true)
             }
             Work::Delete { conn, items } => delete(&mut run, &conn, &items),
-            Work::Trash { conn, items } => trash(&mut run, &conn, &items, &mut out),
+            Work::Trash { conn, items, unlock } => trash(&mut run, &conn, &items, unlock, &mut out),
             Work::Ops(ops) => run_ops(&mut run, &ops, &mut out),
             Work::Sync { src, dst, plan } => sync(&mut run, &src, &dst, &plan),
             Work::Rsync { src, dst, src_dir, dst_dir, opts, remote, local, upload, plan } => {
@@ -645,32 +653,131 @@ fn delete(run: &mut Run, conn: &Conn, items: &[Item]) -> Res<()> {
     run_steps(run, conn, conn, steps)
 }
 
-fn trash(run: &mut Run, conn: &Conn, items: &[Item], out: &mut Output) -> Res<()> {
+/// Moves one item on this Mac to the Trash, downloading it first if it is only in the cloud.
+fn trash_local(run: &mut Run, path: &std::path::Path) -> Result<std::path::PathBuf, crate::mac::TrashError> {
+    let mut last: Option<Instant> = None;
+    crate::mac::trash_with(path, &mut |item, visit| {
+        run.check()?;
+        if let crate::mac::Visit::Download(size) = visit {
+            // a big download is always named; small ones at most every 100 ms
+            let due = last.is_none_or(|said| said.elapsed() > Duration::from_millis(100));
+            if due || size >= 1_000_000 {
+                last = Some(Instant::now());
+                let name = item.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                run.say(0, &format!("Downloading “{name}” from the cloud"));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Unlocks a locked item and moves it to the Trash; if it stays where it was, it is
+/// locked again.
+fn trash_unlocked(run: &mut Run, path: &std::path::Path) -> Res<std::path::PathBuf> {
+    crate::mac::set_locked(path, false).map_err(|e| format!("it is locked and couldn't be unlocked ({e})"))?;
+    match trash_local(run, path) {
+        Ok(t) => Ok(t),
+        Err(e) if std::fs::symlink_metadata(path).is_ok() => match crate::mac::set_locked(path, true) {
+            Ok(()) => Err(e.text),
+            Err(lock_err) => Err(format!("{}; it is left unlocked, as locking it again failed ({lock_err})", e.text)),
+        },
+        Err(e) => Err(e.text),
+    }
+}
+
+/// Moves an item, unlocking it first if it is locked (and locking it again if the move
+/// fails); with `lock_after`, it is locked where it lands. Undo and redo of Move to Trash
+/// for locked items.
+fn rename_locked(conn: &Conn, from: &str, to: &str, lock_after: bool) -> Res<()> {
+    let name = vfs::file_name(from);
+    let (from_local, to_local) = {
+        let mut c = lock(conn);
+        (c.local_path(from), c.local_path(to))
+    };
+    let (Some(from_local), Some(to_local)) = (from_local, to_local) else {
+        return Err("Locked items can only be moved on this Mac or on a mounted share".into());
+    };
+    let was_locked = crate::mac::is_locked(&from_local);
+    if was_locked {
+        crate::mac::set_locked(&from_local, false).map_err(|e| format!("“{name}” is locked and couldn't be unlocked ({e})"))?;
+    }
+    if let Err(e) = lock(conn).rename(from, to) {
+        if was_locked && let Err(lock_err) = crate::mac::set_locked(&from_local, true) {
+            return Err(format!("“{name}”: {e}; it is left unlocked, as locking it again failed ({lock_err})"));
+        }
+        return Err(format!("“{name}”: {e}"));
+    }
+    if lock_after {
+        crate::mac::set_locked(&to_local, true).map_err(|e| format!("“{name}” is back but unlocked: locking it again failed ({e})"))?;
+    }
+    Ok(())
+}
+
+fn trash(run: &mut Run, conn: &Conn, items: &[Item], unlock: bool, out: &mut Output) -> Res<()> {
     let _ = run.tx.send(Msg::JobTotal { id: run.id, total: 0, files: items.len() });
     let mut failed = Vec::new();
+    // changed since the person was asked about them: not failures, so no Delete Immediately
+    let mut left_alone = Vec::new();
     for it in items {
         run.check()?;
         run.say(0, &it.name);
         let local = lock(conn).local_path(&it.path);
-        let r = match local {
-            Some(p) => crate::mac::trash(&p),
-            None => Err("this place has no Trash".into()),
+        let Some(local) = local else {
+            failed.push(format!("“{}”: this place has no Trash", it.name));
+            continue;
         };
-        let orig = lock(conn).local_path(&it.path).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| it.path.clone());
-        match r {
-            Ok(t) => out.trashed.push((orig, t.to_string_lossy().to_string())),
-            Err(e) => failed.push(format!("“{}”: {e}", it.name)),
+        if unlock {
+            // the person agreed to move these locked items anyway
+            match std::fs::symlink_metadata(&local) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    left_alone.push(format!("“{}” isn't there any more.", it.name));
+                    continue;
+                }
+                Err(e) => {
+                    failed.push(format!("“{}”: {e}", it.name));
+                    continue;
+                }
+                Ok(m) if !crate::mac::locked_in(&m) => {
+                    left_alone.push(format!("“{}” isn't locked any more, so it was left where it is.", it.name));
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
+        let moved = if unlock {
+            trash_unlocked(run, &local)
+        } else {
+            match trash_local(run, &local) {
+                // refused because it is locked: asked about once the others are in the Trash
+                Err(e) if e.is_no_permission() && crate::mac::is_locked(&local) => {
+                    run.check()?;
+                    out.locked.push(it.clone());
+                    continue;
+                }
+                moved => moved.map_err(String::from),
+            }
+        };
+        match moved {
+            Ok(t) => out.trashed.push((local.to_string_lossy().to_string(), t.to_string_lossy().to_string())),
+            Err(e) => {
+                // Stop ends the job rather than counting as this item failing
+                run.check()?;
+                failed.push(format!("“{}”: {e}", it.name));
+            }
         }
     }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
+    let mut report = Vec::new();
+    if !failed.is_empty() {
+        report.push(format!(
             "{} couldn't be moved to the Trash:\n{}\n\nUse Delete Immediately (⌥⌘⌫) to delete them for good.",
             if failed.len() == 1 { "One item" } else { "Some items" },
             failed.join("\n")
-        ))
+        ));
     }
+    if !left_alone.is_empty() {
+        report.push(left_alone.join("\n"));
+    }
+    if report.is_empty() { Ok(()) } else { Err(report.join("\n\n")) }
 }
 
 /// Copies a template to `path`, never over a file that is already there.
@@ -731,9 +838,10 @@ fn run_ops(run: &mut Run, ops: &[Op], out: &mut Output) -> Res<()> {
             }
             Op::Trash { conn, path } => {
                 let local = lock(conn).local_path(path).ok_or("this place has no Trash")?;
-                let t = crate::mac::trash(&local)?;
+                let t = trash_local(run, &local)?;
                 out.trashed.push((local.to_string_lossy().to_string(), t.to_string_lossy().to_string()));
             }
+            Op::RenameLocked { conn, from, to, lock_after } => rename_locked(conn, from, to, *lock_after)?,
             Op::Symlink { conn, target, path } => lock(conn).symlink(target, path)?,
             Op::Alias { conn, target, path } => {
                 let (t, p) = {
@@ -1262,6 +1370,57 @@ mod tests {
             assert_eq!(std::fs::read_to_string(d.join("dst/report 3.txt")).unwrap(), "second", "{policy:?}");
             assert_eq!(std::fs::read_to_string(d.join("dst/report 2.txt")).unwrap(), "there", "{policy:?}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn locked_items_are_asked_about_then_unlocked_into_the_trash() {
+        let d = std::env::temp_dir().join(format!("flyexplorer-jobs-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("box")).unwrap();
+        std::fs::write(d.join("plain.txt"), b"plain").unwrap();
+        std::fs::write(d.join("locked.txt"), b"locked").unwrap();
+        std::fs::write(d.join("box/inner locked.txt"), b"inner").unwrap();
+        crate::mac::set_locked(&d.join("locked.txt"), true).unwrap();
+        // a locked file inside a folder doesn't keep the folder out of the Trash
+        crate::mac::set_locked(&d.join("box/inner locked.txt"), true).unwrap();
+        let item = |name: &str, is_dir: bool| Item {
+            path: d.join(name).to_string_lossy().to_string(),
+            name: name.into(),
+            is_dir,
+            size: None,
+            modified: None,
+            to_name: None,
+        };
+        let all = vec![item("plain.txt", false), item("locked.txt", false), item("box", true)];
+
+        let (r, out) = go_soon(Work::Trash { conn: conn(), items: all, unlock: false });
+        r.unwrap();
+        assert_eq!(out.locked.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["locked.txt"]);
+        assert_eq!(out.trashed.len(), 2, "the others went to the Trash");
+        assert!(d.join("locked.txt").exists() && crate::mac::is_locked(&d.join("locked.txt")), "left as it was");
+        let mut in_trash = out.trashed.clone();
+
+        let (r, out) = go_soon(Work::Trash { conn: conn(), items: out.locked, unlock: true });
+        r.unwrap();
+        assert!(out.locked.is_empty());
+        assert_eq!(out.trashed.len(), 1);
+        assert!(!d.join("locked.txt").exists());
+        in_trash.extend(out.trashed);
+
+        // unlocked in the meantime: left alone, and the person is told
+        std::fs::write(d.join("was locked.txt"), b"x").unwrap();
+        let (r, out) = go_soon(Work::Trash { conn: conn(), items: vec![item("was locked.txt", false)], unlock: true });
+        let refused = r.unwrap_err();
+        assert!(refused.contains("isn't locked any more") && !refused.contains("Delete Immediately"), "{refused}");
+        assert!(out.trashed.is_empty() && d.join("was locked.txt").exists());
+
+        // put everything back, then clean up
+        for (orig, trashed) in &in_trash {
+            std::fs::rename(trashed, orig).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(d.join("locked.txt")).unwrap(), "locked");
+        crate::mac::set_locked(&d.join("box/inner locked.txt"), false).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

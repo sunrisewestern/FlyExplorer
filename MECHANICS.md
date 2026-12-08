@@ -203,7 +203,15 @@ sets itself wins.
 - Progress shows bytes done of total and the current file in the bottom bar.
 - Move within this Mac is a rename; elsewhere it is copy then delete.
 - On this Mac and mounted shares, Delete moves items to the Trash (NSFileManager
-  `trashItemAtURL`), with no question; it can be undone. Delete Now and deleting on
+  `trashItemAtURL`), with no question; it can be undone. Locked items (Finder's Get Info
+  “Locked”) are left where they are while the rest go; then one question asks whether to
+  move them anyway, and on yes the ones still locked are unlocked and moved (one unlocked
+  or gone in the meantime is left alone and named). Undo puts them back locked again; a
+  folder isn't held back by locked items inside it. The undo step names what went to the
+  Trash. Cloud-only items in OneDrive and other File Provider folders are downloaded
+  first (the bottom bar shows each file; Stop stops the job), since macOS won't trash them
+  otherwise; when the disk hasn't room for them nothing is downloaded and the message says
+  how much is needed. A failure names macOS's error code. Delete Now and deleting on
   servers (no Trash there) are permanent and ask first. Empty Trash asks first and goes
   through Finder. Deleting (or replacing) a link to a folder on this Mac or a mounted share
   deletes the link itself, never what is in the folder it points to, also when the link sits

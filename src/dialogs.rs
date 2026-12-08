@@ -328,6 +328,42 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = false;
             }
         }
+        Dialog::ConfirmTrashLocked { conn, items } => {
+            let mut ok = false;
+            window("Move to Trash").show(ctx, |ui| {
+                if items.len() == 1 {
+                    ui.label(format!("“{}” is locked. Move it to the Trash anyway?", items[0].name));
+                    note(ui, "It is unlocked first. Undo puts it back and locks it again.");
+                } else {
+                    ui.label(format!("{} items are locked. Move them to the Trash anyway?", items.len()));
+                    note(ui, "They are unlocked first. Undo puts them back and locks them again.");
+                }
+                // the question can come after the pane has moved on: say where they are
+                let folders: std::collections::BTreeSet<String> = items.iter().filter_map(|it| crate::vfs::parent(&it.path)).collect();
+                if folders.len() == 1
+                    && let Some(folder) = folders.first()
+                {
+                    note(ui, &format!("In {}", crate::ui::display_path(folder)));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.button("Move to Trash").clicked() {
+                        ok = true;
+                    }
+                });
+            });
+            if esc {
+                keep = false;
+            }
+            if ok && keep {
+                let items = std::mem::take(items);
+                app.trash_items(conn.clone(), items, true);
+                keep = false;
+            }
+        }
         Dialog::ConfirmEmptyTrash => {
             let mut ok = false;
             window("Empty Trash").show(ctx, |ui| {
