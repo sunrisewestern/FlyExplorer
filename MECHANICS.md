@@ -123,6 +123,9 @@ sets itself wins.
 
 ## Tabs, views and moving around
 
+- Folders opened with the app (`open -a FlyExplorer <folder>`, Finder's Open With, or a
+  folder dropped on the Dock icon) open in a new tab of the front window; a file or an app
+  opens its folder with it selected. Links that aren't files on this Mac are ignored.
 - Each pane has its own row of tabs; each tab keeps its own place, connection, history,
   selection and view. Pinned tabs sit first, show only their icon and can't be closed with ⌘W.
   Opening something never replaces a tab: Open in Other Pane, a new connection, a server or
@@ -237,7 +240,7 @@ sets itself wins.
   already in the folder; swapped names (a→b, b→a) go through a temporary name.
 - New File, Duplicate (“name copy”), Make Alias (a Finder alias, this Mac only), Make Symlink
   (this Mac and SFTP), Finder Tags (the seven colour tags, this Mac only), Open With (apps
-  from Launch Services), Open in Terminal (this Mac, mounted shares, or `ssh` into the folder
+  from Launch Services, each with its icon), Open in Terminal (this Mac, mounted shares, or `ssh` into the folder
   on SFTP servers), Reveal in Finder, Invert Selection and Quick Select (select or deselect by
   pattern).
 - New Document (File menu, and a folder's right-click menu) lists every file in the Templates

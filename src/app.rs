@@ -1300,10 +1300,14 @@ impl App {
     }
 
     pub fn open_local_tab(&mut self, side: usize, path: String) {
+        self.open_local_tab_selecting(side, path, None);
+    }
+
+    fn open_local_tab_selecting(&mut self, side: usize, path: String, select: Option<String>) {
         let mut t = Pane::local(path.clone());
         t.view = self.panes[side].view;
         let uid = self.add_tab(side, t);
-        self.navigate_uid(uid, path, false, None, false);
+        self.navigate_uid(uid, path, false, select, false);
     }
 
     /// Gives a tab a new connection; the old one closes when no other tab uses it.
@@ -3230,6 +3234,22 @@ impl App {
         self.open_path_in_tab(a, if other { 1 - a } else { a }, path, select);
     }
 
+    /// Opens a folder on this Mac in a new tab of the active pane; for a file (or an app
+    /// bundle), its folder with it selected.
+    pub fn open_local_path(&mut self, path: &std::path::Path) {
+        let is_app = path.extension().is_some_and(|ext| ext == "app");
+        let (dir, select) = if path.is_dir() && !is_app {
+            (path.to_path_buf(), None)
+        } else {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) if parent.is_absolute() => (parent.to_path_buf(), Some(name.to_string_lossy().into_owned())),
+                _ => return,
+            }
+        };
+        let side = self.active;
+        self.open_local_tab_selecting(side, dir.to_string_lossy().into_owned(), select);
+    }
+
     /// Opens a folder of `from`'s place in a new tab of `to`.
     pub fn open_path_in_tab(&mut self, from: usize, to: usize, path: String, select: Option<String>) {
         let mut t = self.panes[from].twin();
@@ -4312,6 +4332,13 @@ impl AppHost {
         ctx.request_repaint();
     }
 
+    pub fn focused_app_mut(&mut self) -> &mut App {
+        match self.focused.checked_sub(1).filter(|i| *i < self.extras.len()) {
+            Some(i) => &mut self.extras[i].1,
+            None => &mut self.root,
+        }
+    }
+
     pub fn focused_app(&self) -> &App {
         if self.focused == 0 {
             &self.root
@@ -4418,6 +4445,37 @@ mod tests {
                 return (result, output);
             }
         }
+    }
+
+    #[test]
+    fn open_local_path_opens_folders_and_shows_files_in_their_folder() {
+        let dir = std::env::temp_dir().join(format!("flyexplorer-open-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("Tool.app")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        // screenshot mode leaves the person's settings and session alone
+        let mut app = App::with_ctx_window(egui::Context::default(), Some(dir.join("unused.png")), false);
+        let text = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
+        let tabs = |app: &App| app.panes.sides[app.active].tabs.len();
+
+        app.open_local_path(&dir.join("sub"));
+        assert_eq!(app.panes[app.active].path, text(dir.join("sub")));
+        let after_folder = tabs(&app);
+
+        app.open_local_path(&dir.join("a.txt"));
+        assert_eq!(app.panes[app.active].path, text(dir.clone()));
+        assert_eq!(tabs(&app), after_folder + 1);
+
+        // an app bundle is shown in its folder, not opened like one
+        app.open_local_path(&dir.join("Tool.app"));
+        assert_eq!(app.panes[app.active].path, text(dir.clone()));
+        assert_eq!(tabs(&app), after_folder + 2);
+
+        // a relative path (what a non-file URL would give) opens nothing
+        app.open_local_path(std::path::Path::new("user@host"));
+        assert_eq!(tabs(&app), after_folder + 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

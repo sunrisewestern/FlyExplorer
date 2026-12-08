@@ -3766,6 +3766,26 @@ impl eframe::App for crate::app::AppHost {
         if crate::mac::take_reopen() && !self.root_visible {
             self.reopen_last_window(ctx);
         }
+        #[cfg(target_os = "macos")]
+        {
+            let opened = crate::mac::take_open_requests();
+            if !opened.is_empty() {
+                if !self.root_visible {
+                    self.reopen_last_window(ctx);
+                }
+                let app = self.focused_app_mut();
+                for path in &opened {
+                    app.open_local_path(path);
+                }
+                // a minimized window comes back to show the new tab
+                let viewport = match self.focused.checked_sub(1).and_then(|i| self.extras.get(i)) {
+                    Some((id, _)) => *id,
+                    None => egui::ViewportId::ROOT,
+                };
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+            }
+        }
 
         let menu_cmds = self.root.menu.as_ref().map(|m| m.poll()).unwrap_or_default();
         for cmd in menu_cmds {

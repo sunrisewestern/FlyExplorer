@@ -96,10 +96,15 @@ fn main() -> eframe::Result {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     #[cfg(target_os = "macos")]
-    if screenshot.is_some() {
-        options.event_loop_builder = Some(Box::new(|builder| {
+    {
+        let background = screenshot.is_some();
+        options.event_loop_builder = Some(Box::new(move |builder| {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
-            builder.with_activate_ignoring_other_apps(false);
+            if background {
+                builder.with_activate_ignoring_other_apps(false);
+            } else {
+                mac::watch_open_requests();
+            }
         }));
     }
     eframe::run_native(

@@ -1159,6 +1159,86 @@ pub fn take_reopen() -> bool {
     REOPEN_APP.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
+// ------------------------------------------------------------------ folders macOS asks us to open
+
+/// Folders and files from `open -a FlyExplorer <path>`, the Dock icon or Finder's Open With.
+static OPEN_REQUESTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+static OPEN_INIT: std::sync::Once = std::sync::Once::new();
+
+unsafe extern "C" fn handle_open_urls(_this: Id, _sel: Sel, _app: Id, urls: Id) {
+    if urls.is_null() {
+        return;
+    }
+    unsafe {
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let count_fn: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const ());
+        let item_at: unsafe extern "C" fn(Id, Sel, usize) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let utf8: unsafe extern "C" fn(Id, Sel) -> *const c_char = std::mem::transmute(objc_msgSend as *const ());
+        let is_file_url: unsafe extern "C" fn(Id, Sel) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+        let mut paths = Vec::new();
+        for i in 0..count_fn(urls, sel("count")) {
+            let url = item_at(urls, sel("objectAtIndex:"), i);
+            // only files and folders on this Mac, not web or mail links
+            if url.is_null() || is_file_url(url, sel("isFileURL")) == 0 {
+                continue;
+            }
+            let path = send0(url, sel("path"));
+            let text = if path.is_null() { std::ptr::null() } else { utf8(path, sel("UTF8String")) };
+            if !text.is_null() {
+                paths.push(PathBuf::from(std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()));
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        OPEN_REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend(paths);
+    }
+    if let Some(ctx) = REOPEN_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// Lets macOS hand the app folders to open (without it, AppKit answers with a "can't open
+/// files in the folder format" alert). Call it before the event loop is built: macOS sends a
+/// launch's folders before `applicationDidFinishLaunching:`, so the handler goes onto winit's
+/// app delegate when the app posts `NSApplicationWillFinishLaunchingNotification`.
+pub fn watch_open_requests() {
+    OPEN_INIT.call_once(|| unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let add_observer: unsafe extern "C" fn(Id, Sel, Id, Id, Id, *const c_void) -> Id = std::mem::transmute(objc_msgSend as *const ());
+        let handler = block2::RcBlock::new(move |_note: Id| {
+            let send0: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            let app = send0(class("NSApplication"), sel("sharedApplication"));
+            let delegate = if app.is_null() { std::ptr::null_mut() } else { send0(app, sel("delegate")) };
+            if !delegate.is_null() {
+                let cls = object_getClass(delegate);
+                if !cls.is_null() {
+                    class_addMethod(cls, sel("application:openURLs:"), handle_open_urls as *const c_void, c"v@:@@".as_ptr());
+                }
+            }
+        });
+        let center = send0(class("NSNotificationCenter"), sel("defaultCenter"));
+        let name = CFString::new("NSApplicationWillFinishLaunchingNotification");
+        let block: &block2::Block<dyn Fn(Id)> = &handler;
+        // the center copies the block and keeps it; the observer is never removed
+        add_observer(
+            center,
+            sel("addObserverForName:object:queue:usingBlock:"),
+            name.as_concrete_TypeRef() as Id,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            block as *const _ as *const c_void,
+        );
+        objc_autoreleasePoolPop(pool);
+    });
+}
+
+/// Folders and files macOS asked the app to open since the last call.
+pub fn take_open_requests() -> Vec<PathBuf> {
+    std::mem::take(&mut *OPEN_REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
 /// Brings the app to the foreground on macOS (e.g. after reopening a hidden window).
 pub fn activate_app() {
     unsafe {
