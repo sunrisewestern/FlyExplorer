@@ -4546,8 +4546,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("flyexplorer-app-locked-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let plain = dir.join("plain.txt");
-        let locked = dir.join("locked.txt");
+        // names of its own: jobs.rs's Trash test runs alongside and sends plain.txt and
+        // locked.txt to the same Trash, where the two would take each other's places
+        let plain = dir.join("undo plain.txt");
+        let locked = dir.join("undo locked.txt");
         std::fs::write(&plain, b"plain").unwrap();
         std::fs::write(&locked, b"locked").unwrap();
         crate::mac::set_locked(&locked, true).unwrap();
@@ -4565,12 +4567,12 @@ mod tests {
         let (result, first) = run_work(Work::Trash { conn: conn.clone(), items: vec![item(&plain), item(&locked)], unlock: false });
         result.unwrap();
         let (plain_entry, _) = App::entry_for(Record::Trash { conn: conn.clone(), unlock: false }, &first, true).unwrap();
-        assert_eq!(plain_entry.label, "Move to Trash of “plain.txt”");
+        assert_eq!(plain_entry.label, "Move to Trash of “undo plain.txt”");
 
         let (result, second) = run_work(Work::Trash { conn: conn.clone(), items: first.locked.clone(), unlock: true });
         result.unwrap();
         let (locked_entry, _) = App::entry_for(Record::Trash { conn: conn.clone(), unlock: true }, &second, true).unwrap();
-        assert_eq!(locked_entry.label, "Move to Trash of “locked.txt”");
+        assert_eq!(locked_entry.label, "Move to Trash of “undo locked.txt”");
 
         // undo puts it back locked; redo unlocks it into the Trash; undo again locks it
         run_work(Work::Ops(locked_entry.undo.clone())).0.unwrap();
