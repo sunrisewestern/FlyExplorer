@@ -130,8 +130,10 @@ sets itself wins.
   selection and view. Pinned tabs sit first, show only their icon and can't be closed with ⌘W.
   Opening something never replaces a tab: Open in Other Pane, a new connection, a server or
   device from the sidebar opened with ⌘, and Clone Pane all open a new tab. Closing a pane's
-  last tab (or Close All Tabs) leaves the pane empty. Closed tabs (up to 30, rebuild choice)
-  come back with Reopen Closed Tab; a server tab reconnects. A server connection is closed
+  last tab (or Close All Tabs) leaves the pane empty; once both panes are empty (in Single
+  Pane, the one on screen), ⌘W closes the window (the Dock icon then opens a fresh one).
+  Closed tabs (up to 30, rebuild choice) come back with Reopen Closed Tab; a server tab
+  reconnects. A server connection is closed
   once no tab uses it. Tabs drag to a new place in their row, or onto the other pane's row
   (or anywhere over the other pane, an empty one too) to move there; pinned tabs stay in front.
 - Views: list (columns, sortable), icons (a grid, file type on the icon) and columns (one
@@ -160,9 +162,9 @@ sets itself wins.
   are listed in the sidebar and the Workspaces menu.
 - Window titles (hidden on the window itself; shown in Mission Control, the Window menu and
   the Dock menu): a window that opened, saved or updated a workspace is named after it, however
-  its tabs change afterwards, until it opens another workspace or the workspace is deleted
-  (renaming it renames the window). Any other window is named after the current tab of the
-  active pane, like Finder. The name is kept with the window when tabs are reopened at launch.
+  its tabs change afterwards, until it opens another workspace, the workspace is deleted or
+  it shows no tab any more (renaming it renames the window). Any other window is
+  named after the current tab of the active pane, like Finder. The name is kept with the window when tabs are reopened at launch.
 - Open in Terminal: iTerm gets a new tab in its front window (a new window when it has none
   open); other terminal apps get a new window.
 

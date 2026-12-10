@@ -1097,7 +1097,7 @@ impl App {
                                 todo.push(Do::OpenWorkspace(wi));
                                 ui.close();
                             }
-                            if ui.button("Update with Current Tabs").clicked() {
+                            if ui.add_enabled(!app.no_tabs_open(), egui::Button::new("Update with Current Tabs")).clicked() {
                                 todo.push(Do::UpdateWorkspace(wi));
                                 ui.close();
                             }
@@ -1433,6 +1433,9 @@ impl App {
                     }
                 }
                 Do::UpdateWorkspace(i) => {
+                    if self.no_tabs_open() {
+                        continue;
+                    }
                     if let Some(name) = self.workspaces.get(i).map(|w| w.name.clone()) {
                         let ws = self.current_workspace(name.clone());
                         self.workspaces[i] = ws;
@@ -3921,6 +3924,7 @@ impl eframe::App for crate::app::AppHost {
             for idx in close_indices.into_iter().rev() {
                 self.extras.remove(idx);
             }
+            ctx.request_repaint();
             if self.focused > self.extras.len() {
                 self.focused = 0;
             }

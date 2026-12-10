@@ -792,7 +792,8 @@ pub struct App {
     pub session_dirty: Option<Instant>,
     pub workspaces: Vec<Workspace>,
     /// The workspace this window opened or saved last; it names the window until another
-    /// workspace is opened or it is deleted, however the tabs change meanwhile.
+    /// workspace is opened, it is deleted or every tab of the window is closed, however the
+    /// tabs change meanwhile.
     pub workspace: Option<String>,
     /// Workspaces renamed in this window (old name, new name), for the other windows.
     pub workspace_renames: Vec<(String, String)>,
@@ -1090,8 +1091,8 @@ impl App {
         if !w.sides[0].is_empty() || !w.sides[1].is_empty() {
             let ws = Workspace { name: String::new(), sides: w.sides.clone(), current: w.current, active: w.active };
             self.open_workspace(&ws);
+            self.workspace = w.workspace.clone();
         }
-        self.workspace = w.workspace.clone();
     }
 
     pub fn save_session(&self) {
@@ -1454,7 +1455,26 @@ impl App {
         gone.size_cancel.store(true, Ordering::Relaxed);
         self.release(gone.conn);
         self.refresh(side);
+        self.forget_workspace_if_empty();
         self.session_changed();
+    }
+
+    /// Whether the window shows no tab: every pane is empty, or in Single Pane mode the one
+    /// on screen is (the hidden pane's tabs don't count).
+    pub fn no_tabs_open(&self) -> bool {
+        let empty = |side: usize| self.panes.sides[side].tabs.iter().all(|t| t.blank);
+        if self.settings.single_pane {
+            return empty(self.active);
+        }
+        empty(0) && empty(1)
+    }
+
+    /// A window whose last tab closed no longer holds its workspace, so it is named after
+    /// its tabs again.
+    fn forget_workspace_if_empty(&mut self) {
+        if self.workspace.is_some() && self.no_tabs_open() {
+            self.workspace = None;
+        }
     }
 
     /// Moves a tab to position `at` of pane `to` (counted before the move); a pane left
@@ -1513,6 +1533,7 @@ impl App {
             t.size_cancel.store(true, Ordering::Relaxed);
             self.release(t.conn);
         }
+        self.forget_workspace_if_empty();
         self.session_changed();
     }
 
@@ -3683,8 +3704,11 @@ impl App {
             // an empty panel: only what makes or finds a tab
             return matches!(
                 action,
-                NewWindow | CloseWindow | NewTab | ReopenTab | Connect | Settings | QuickOpen | OpenTemplatesFolder | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
+                NewWindow | CloseWindow | CloseTab | NewTab | ReopenTab | Connect | Settings | QuickOpen | OpenTemplatesFolder | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
             ) && match action {
+                // with no tab open anywhere in the window, ⌘W closes the window
+                CloseTab => self.no_tabs_open(),
+                SaveWorkspace => !self.no_tabs_open(),
                 ReopenTab => !self.closed.is_empty(),
                 Undo => !self.undo.is_empty(),
                 Redo => !self.redo.is_empty(),
@@ -3814,6 +3838,7 @@ impl App {
             CustomizeToolbar => {
                 self.dialog = Some(Dialog::CustomizeToolbar { items: self.settings.toolbar.clone(), drag: None })
             }
+            CloseTab if self.no_tabs_open() => self.want_close_window = true,
             CloseTab => {
                 let cur = self.panes.sides[a].cur;
                 self.close_tab(a, cur);
@@ -4281,6 +4306,11 @@ impl AppHost {
     }
 
     pub fn reopen_last_window(&mut self, ctx: &egui::Context) {
+        // a window closed once it had no tab left comes back as a fresh one, like ⌘N
+        if !self.root_visible && self.root.no_tabs_open() {
+            self.open_new_window(ctx, None);
+            return;
+        }
         if !self.root_visible {
             self.root_visible = true;
             self.focused = 0;
@@ -4508,6 +4538,62 @@ mod tests {
                 return (result, output);
             }
         }
+    }
+
+    #[test]
+    fn closing_every_tab_forgets_the_workspace_and_cmd_w_closes_the_window() {
+        // screenshot mode leaves the person's settings and session alone, and opens one
+        // unpinned tab in each pane
+        let png = std::env::temp_dir().join(format!("flyexplorer-close-all-{}.png", std::process::id()));
+        let fresh = || {
+            let mut app = App::with_ctx_window(egui::Context::default(), Some(png.clone()), false);
+            app.workspace = Some("Work".into());
+            // the person's own settings are read: set the pane mode each case needs
+            app.settings.single_pane = false;
+            app
+        };
+
+        // ---- one pane emptied: the window still has tabs and keeps its workspace
+        let mut app = fresh();
+        app.active = 0;
+        app.run_action(Action::CloseTab);
+        assert!(app.panes[0].blank);
+        assert!(!app.no_tabs_open());
+        assert_eq!(app.workspace.as_deref(), Some("Work"));
+        assert!(!app.enabled(Action::CloseTab), "⌘W must not close a window that still has tabs");
+        app.run_action(Action::CloseTab);
+        assert!(!app.want_close_window);
+
+        // ---- the last tab closed with ⌘W: the window is no longer that workspace
+        app.active = 1;
+        app.run_action(Action::CloseTab);
+        assert!(app.no_tabs_open());
+        assert_eq!(app.workspace, None);
+        assert!(!app.enabled(Action::SaveWorkspace), "an empty window has nothing to save");
+
+        // ---- ⌘W with no tab open closes the window
+        assert!(app.enabled(Action::CloseTab));
+        app.run_action(Action::CloseTab);
+        assert!(app.want_close_window);
+
+        // ---- Close All Tabs emptying the window forgets the workspace too
+        let mut app = fresh();
+        app.close_all_tabs(1);
+        assert_eq!(app.workspace.as_deref(), Some("Work"));
+        app.close_all_tabs(0);
+        assert!(app.no_tabs_open());
+        assert_eq!(app.workspace, None);
+
+        // ---- Single Pane: only the pane on screen counts, the hidden one's tabs don't
+        let mut app = fresh();
+        app.settings.single_pane = true;
+        app.active = 0;
+        app.run_action(Action::CloseTab);
+        assert!(!app.panes[1].blank, "the hidden pane keeps its tab");
+        assert!(app.no_tabs_open());
+        assert_eq!(app.workspace, None);
+        app.run_action(Action::CloseTab);
+        assert!(app.want_close_window);
     }
 
     #[test]
