@@ -287,6 +287,7 @@ impl Vfs for SftpVfs {
                 mode: st.perm,
                 link,
                 tags: Vec::new(),
+                not_downloaded: false,
             });
         }
         Ok(out)

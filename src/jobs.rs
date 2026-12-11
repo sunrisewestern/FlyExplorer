@@ -36,6 +36,11 @@ pub enum Msg {
     JobDone { id: u64, result: Res<()>, output: Output },
     Opened { result: Res<()> },
     DirSize { uid: u64, dir: String, name: String, size: Res<u64> },
+    /// Whether folder `name` in `dir` holds anything only in the cloud, from cloud check
+    /// number `check` (see `Pane::cloud_checks`).
+    CloudFolder { uid: u64, dir: String, check: u64, name: String, cloud: bool },
+    /// Cloud check number `check` of `dir` has looked at all its folders.
+    CloudCheckDone { uid: u64, dir: String, check: u64 },
     Found { search: u64, items: Vec<(String, Entry)>, done: bool },
     SyncPlan { token: u64, result: Res<Vec<crate::sync::Action>> },
     InfoLoaded { token: u64, result: Res<Vec<(String, Info)>> },

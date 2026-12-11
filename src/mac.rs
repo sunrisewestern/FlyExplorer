@@ -11,6 +11,7 @@ use core_foundation_sys::error::CFErrorRef;
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ------------------------------------------------------------------ Objective-C, just enough
 
@@ -43,6 +44,7 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFURLTagNamesKey: CFStringRef;
+    static kCFURLIsUbiquitousItemKey: CFStringRef;
     fn CFURLCopyResourcePropertyForKey(url: CFURLRef, key: CFStringRef, value: *mut CFTypeRef, err: *mut CFErrorRef) -> Boolean;
     fn CFURLSetResourcePropertyForKey(url: CFURLRef, key: CFStringRef, value: CFTypeRef, err: *mut CFErrorRef) -> Boolean;
 }
@@ -214,9 +216,89 @@ pub fn set_locked(p: &Path, locked: bool) -> Res<()> {
     Ok(())
 }
 
-fn is_dataless(m: &std::fs::Metadata) -> bool {
+/// Whether an item is only in the cloud (OneDrive or another File Provider hasn't
+/// downloaded it), from metadata already read.
+pub fn is_dataless(m: &std::fs::Metadata) -> bool {
     use std::os::macos::fs::MetadataExt;
     m.st_flags() & SF_DATALESS != 0
+}
+
+/// Where File Providers keep their folders, as real paths (links resolved):
+/// ~/Library/CloudStorage (OneDrive, Dropbox, Google Drive and the like) and
+/// ~/Library/Mobile Documents (iCloud Drive).
+pub fn file_provider_roots() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else { return Vec::new() };
+    ["Library/CloudStorage", "Library/Mobile Documents"]
+        .iter()
+        .map(|root| std::fs::canonicalize(home.join(root)).unwrap_or_else(|_| home.join(root)))
+        .collect()
+}
+
+/// Whether folder `p` (a real path) is one a File Provider keeps: inside one of `roots`, or,
+/// when `ask_macos`, what macOS calls a cloud item (such as iCloud's Desktop and Documents).
+pub fn in_file_provider(p: &Path, roots: &[PathBuf], ask_macos: bool) -> bool {
+    roots.iter().any(|root| p.starts_with(root)) || (ask_macos && is_ubiquitous_folder(p))
+}
+
+/// What macOS says of a folder's `NSURLIsUbiquitousItemKey`. Reads nothing from the cloud.
+fn is_ubiquitous_folder(p: &Path) -> bool {
+    let Some(url) = CFURL::from_path(p, true) else { return false };
+    unsafe {
+        let mut value: CFTypeRef = std::ptr::null();
+        let ok = CFURLCopyResourcePropertyForKey(url.as_concrete_TypeRef(), kCFURLIsUbiquitousItemKey, &mut value, std::ptr::null_mut());
+        if ok == 0 || value.is_null() {
+            return false;
+        }
+        CFType::wrap_under_create_rule(value).downcast::<core_foundation::boolean::CFBoolean>().is_some_and(bool::from)
+    }
+}
+
+/// Whether anything in folder `p`, at any depth, is only in the cloud. Each folder is
+/// looked at before it is opened: a cloud-only one counts without being opened (listing it
+/// would fetch it), and links aren't followed. Shallow items come first, so one big folder
+/// deep down can't use up `limit` before the rest is seen. `None` when it can't tell:
+/// stopped, `p` isn't a folder that can be read, or more than `limit` items looked at.
+/// Folders inside that can't be read are passed over.
+pub fn holds_cloud_only(p: &Path, limit: usize, cancel: &AtomicBool) -> Option<bool> {
+    let mut queue = std::collections::VecDeque::from([p.to_path_buf()]);
+    let mut seen = 0;
+    while let Some(dir) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        // as it is now, not as it was listed: it may have become cloud-only or a link since
+        let top = dir == p;
+        let Ok(m) = std::fs::symlink_metadata(&dir) else {
+            if top {
+                return None;
+            }
+            continue;
+        };
+        if is_dataless(&m) {
+            return Some(true);
+        }
+        let list = if m.is_dir() { std::fs::read_dir(&dir).ok() } else { None };
+        let Some(list) = list else {
+            if top {
+                return None;
+            }
+            continue;
+        };
+        for entry in list.flatten() {
+            seen += 1;
+            if seen > limit || cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let Ok(m) = entry.metadata() else { continue };
+            if is_dataless(&m) {
+                return Some(true);
+            }
+            if m.is_dir() {
+                queue.push_back(entry.path());
+            }
+        }
+    }
+    Some(false)
 }
 
 /// Notes what in `p` is only in the cloud. Entries on this Mac that can't be read are
@@ -801,6 +883,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folders_on_this_disk_hold_nothing_in_the_cloud() {
+        let base = std::env::temp_dir().join(format!("flyexplorer-cloud-check-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("a/b")).unwrap();
+        std::fs::write(base.join("a/b/c.txt"), "x").unwrap();
+        std::fs::write(base.join("d.txt"), "x").unwrap();
+        let go = AtomicBool::new(false);
+        assert_eq!(holds_cloud_only(&base, 100, &go), Some(false));
+        // too many items, or stopped: can't tell
+        assert_eq!(holds_cloud_only(&base, 2, &go), None);
+        assert_eq!(holds_cloud_only(&base, 100, &AtomicBool::new(true)), None);
+        assert_eq!(holds_cloud_only(&base.join("a/b"), 100, &go), Some(false));
+        std::fs::create_dir_all(base.join("empty")).unwrap();
+        assert_eq!(holds_cloud_only(&base.join("empty"), 100, &AtomicBool::new(true)), None);
+        assert_eq!(holds_cloud_only(&base.join("d.txt"), 100, &go), None);
+        assert_eq!(holds_cloud_only(&base.join("missing"), 100, &go), None);
+        let roots = file_provider_roots();
+        assert!(!in_file_provider(&base, &roots, true));
+        assert!(roots.iter().all(|root| in_file_provider(&root.join("OneDrive-Test/x"), &roots, false)));
+        assert!(!in_file_provider(&base.join("CloudStorage"), &roots, false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn app_icon_has_pixels() {
         let icon = file_icon(Path::new("/System/Applications/TextEdit.app"), 32.0).expect("an icon");
         assert_eq!((icon.width, icon.height), (32, 32));
@@ -881,6 +986,14 @@ mod tests {
             assert!(started.elapsed().as_secs() < 120, "the File Provider didn't upload the test items");
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
+        // the listing marks them cloud-only, without downloading them
+        let cloud_only = |dir: &Path, name: &str| crate::vfs::list_local(dir).unwrap().into_iter().find(|e| e.name == name).map(|e| e.not_downloaded);
+        assert_eq!(cloud_only(&cloud, &file_name_of(&file)), Some(true));
+        assert_eq!(cloud_only(&folder.join("sub"), "inner.txt"), Some(true));
+        assert!(is_dataless(&std::fs::symlink_metadata(&file).unwrap()), "listing downloaded nothing");
+        // the folder holding it shows the cloud too
+        assert!(in_file_provider(&std::fs::canonicalize(&folder).unwrap(), &file_provider_roots(), true));
+        assert_eq!(holds_cloud_only(&folder, 1000, &AtomicBool::new(false)), Some(true));
         let mut cloud = CloudOnly::default();
         find_cloud_only(&folder, &mut |_, _| Ok(()), &mut cloud).unwrap();
         assert_eq!(cloud.files.len(), 1, "the file in the test folder is cloud-only");

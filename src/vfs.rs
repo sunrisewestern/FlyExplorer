@@ -18,6 +18,10 @@ pub struct Entry {
     pub link: bool,
     /// Finder tags (this Mac and mounted shares only).
     pub tags: Vec<String>,
+    /// Shown with Finder's cloud: a OneDrive (or other File Provider) item not downloaded to
+    /// this Mac, or a folder with such an item anywhere inside (see `mac::holds_cloud_only`,
+    /// checked after listing).
+    pub not_downloaded: bool,
 }
 
 impl Entry {
@@ -405,8 +409,11 @@ fn list_local_opts(dir: &Path, with_tags: bool) -> Res<Vec<Entry>> {
         let name = item.file_name().to_string_lossy().to_string();
         let lmeta = item.metadata();
         let link = lmeta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
-        // follow symlinks so linked folders open like folders
-        let meta = if link { std::fs::metadata(item.path()).or(lmeta) } else { lmeta };
+        // the item's own flag (a link's, not its target's); reading it downloads nothing
+        let not_downloaded = lmeta.as_ref().is_ok_and(crate::mac::is_dataless);
+        // follow symlinks so linked folders open like folders (not a cloud-only one:
+        // following it would download it)
+        let meta = if link && !not_downloaded { std::fs::metadata(item.path()).or(lmeta) } else { lmeta };
         let (is_dir, size, modified, created, mode) = match meta {
             Ok(m) => {
                 use std::os::unix::fs::MetadataExt;
@@ -424,6 +431,7 @@ fn list_local_opts(dir: &Path, with_tags: bool) -> Res<Vec<Entry>> {
             mode,
             link,
             tags,
+            not_downloaded,
         });
     }
     Ok(out)
@@ -568,6 +576,17 @@ mod tests {
         assert!(!is_within(&format!("{l}/sub"), &r, false));
         assert!(is_within("/a/b", "/a/b/", false));
         assert!(!is_within("/a/bc", "/a/b", false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn files_on_this_disk_are_not_cloud_only() {
+        let base = std::env::temp_dir().join(format!("flyexplorer-vfs-cloud-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+        let listed = list_local(&base).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|e| !e.not_downloaded), "{listed:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

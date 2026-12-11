@@ -92,6 +92,7 @@ impl FtpVfs {
             link: f.is_symlink(),
             name,
             tags: Vec::new(),
+            not_downloaded: false,
         })
     }
 

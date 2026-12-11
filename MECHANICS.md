@@ -138,6 +138,26 @@ sets itself wins.
   (or anywhere over the other pane, an empty one too) to move there; pinned tabs stay in front.
 - Views: list (columns, sortable), icons (a grid, file type on the icon) and columns (one
   column per folder level down to the current folder, the last one listing it).
+- Items on this Mac that are only in the cloud (OneDrive and other File Provider folders,
+  not yet downloaded) show Finder's cloud with a down arrow: at the right end of the Name
+  column in List view, on the icon's lower right in Icons view, and before the chevron or
+  tags in Columns view; it is left out where the column is too narrow. It is read from the
+  item's own flag (`SF_DATALESS`), so showing it downloads nothing (a cloud-only link is
+  shown as it is, not followed). A folder shows it too when anything inside it, at any
+  depth, is only in the cloud: after a folder on this Mac is listed, those of its folders in
+  ~/Library/CloudStorage or ~/Library/Mobile Documents (or that macOS calls a cloud item,
+  such as iCloud's Desktop and Documents) are looked through in the background (one at a
+  time, shallow items first, stopping at the first cloud-only item, never opening a
+  cloud-only folder or following a link) and get the cloud as each answer comes; one with
+  more than 50,000 items to look at, or that can't be read, shows none. This covers the
+  tab's folder, unfolded folders and every Columns view column as it shows. Listing a
+  folder again starts its looking over; it stops when the folder is folded or gone, another
+  folder is previewed, the tab has gone somewhere the folder isn't on the way to (Columns
+  view still shows those), or the tab or a window that goes away closes. A column whose
+  looking was stopped is looked through again when it shows. Finder's own rule for folders
+  isn't public and sometimes differs.
+  It all changes when the folder is listed again (⌘R, going back in, or after a file
+  operation); until it is looked through again a folder keeps its cloud.
 - Folding (rebuild choice, on by default; Settings → General → "Fold and unfold folders in
   List view"): in an ungrouped List view each folder has a disclosure triangle. Clicking it,
   or → on the folder, unfolds it in place: its contents follow it, indented one step per

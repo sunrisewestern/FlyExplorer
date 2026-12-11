@@ -125,6 +125,13 @@ pub struct Pane {
     pub sizes: HashMap<String, u64>,
     pub sizing: HashSet<String>,
     pub size_cancel: Arc<AtomicBool>,
+    /// The cloud checks (`App::check_cloud_folders`) running for folders this tab shows, by
+    /// folder: the latest check's number, and its stop flag. A check is forgotten when it
+    /// ends or is stopped.
+    pub cloud_checks: HashMap<String, (u64, Arc<AtomicBool>)>,
+    /// Folders whose cloud check has ended, as listed now: a Columns view column shown again
+    /// isn't looked through again, while one whose check was stopped is.
+    pub cloud_checked: HashSet<String>,
     /// Column view: listings of the folders around this one.
     pub cols: HashMap<String, Vec<Entry>>,
     pub cols_pending: HashSet<String>,
@@ -186,6 +193,8 @@ impl Pane {
             sizes: HashMap::new(),
             sizing: HashSet::new(),
             size_cancel: Arc::new(AtomicBool::new(false)),
+            cloud_checks: HashMap::new(),
+            cloud_checked: HashSet::new(),
             cols: HashMap::new(),
             cols_pending: HashSet::new(),
             expanded: BTreeSet::new(),
@@ -373,6 +382,8 @@ impl Pane {
         if self.expanded.is_empty() && !self.entries.iter().any(|e| e.depth() > 0) {
             return;
         }
+        let here = self.path.clone();
+        self.stop_cloud_checks_where(|dir| dir != here && vfs::is_within(dir, &here, false));
         let keep = |n: &String| !n.contains('/');
         // a cursor inside an unfolded folder goes away (not onto the folder, unseen)
         let cur = self.cursor.and_then(|c| self.entries.get(c)).filter(|e| e.depth() == 0).map(|e| e.name.clone());
@@ -444,11 +455,85 @@ impl Pane {
         }
     }
 
+    /// Stops the tab's work in the background (folder sizes, the cloud check).
+    pub fn stop_background(&self) {
+        self.size_cancel.store(true, Ordering::Relaxed);
+        for (_, stop) in self.cloud_checks.values() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A new cloud check of `dir`, which stops the one before it: its number and stop flag.
+    pub fn new_cloud_check(&mut self, dir: &str) -> (u64, Arc<AtomicBool>) {
+        let check = (next_uid(), Arc::new(AtomicBool::new(false)));
+        if let Some((_, stop)) = self.cloud_checks.insert(dir.to_string(), check.clone()) {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.cloud_checked.remove(dir);
+        check
+    }
+
+    /// Stops and forgets the cloud checks of the folders `stop` picks. Such a folder counts
+    /// as not looked through, so a Columns view column of it is checked again when shown.
+    pub fn stop_cloud_checks_where(&mut self, stop: impl Fn(&str) -> bool) {
+        self.cloud_checks.retain(|dir, (_, flag)| {
+            let stopped = stop(dir);
+            if stopped {
+                flag.store(true, Ordering::Relaxed);
+            }
+            !stopped
+        });
+    }
+
+    /// Whether a Columns view column of `dir` (listed in `cols`) still needs its cloud check.
+    pub fn column_needs_cloud_check(&self, dir: &str) -> bool {
+        !self.is_remote() && self.cols.contains_key(dir) && !self.cloud_checks.contains_key(dir) && !self.cloud_checked.contains(dir)
+    }
+
+    /// Gone to `path`: stops the cloud checks of folders not on the way there (Columns view
+    /// still shows those).
+    pub fn stop_cloud_checks_off(&mut self, path: &str) {
+        self.stop_cloud_checks_where(|dir| !vfs::is_within(path, dir, false));
+    }
+
+    /// An answer from cloud check `check` of `dir`, taken only from the latest check.
+    pub fn cloud_answer(&mut self, dir: &str, check: u64, name: &str, cloud: bool) {
+        if self.cloud_checks.get(dir).is_some_and(|(latest, _)| *latest == check) {
+            self.mark_cloud_folder(dir, name, cloud);
+        }
+    }
+
+    /// Cloud check `check` of `dir` has looked at all its folders.
+    pub fn cloud_check_done(&mut self, dir: &str, check: u64) {
+        if self.cloud_checks.get(dir).is_some_and(|(latest, _)| *latest == check) {
+            self.cloud_checks.remove(dir);
+            self.cloud_checked.insert(dir.to_string());
+        }
+    }
+
+    /// Notes whether folder `name` in `dir` holds anything only in the cloud, wherever the
+    /// pane shows it: in its folder, inside an unfolded folder, or in a column.
+    pub fn mark_cloud_folder(&mut self, dir: &str, name: &str, cloud: bool) {
+        let shown = if dir == self.path {
+            Some(name.to_string())
+        } else {
+            dir.strip_prefix(&format!("{}/", self.path.trim_end_matches('/'))).map(|rel| format!("{rel}/{name}"))
+        };
+        if let Some(e) = shown.and_then(|shown| self.entries.iter_mut().find(|e| e.is_dir && !e.link && e.name == shown)) {
+            e.not_downloaded = cloud;
+        }
+        if let Some(e) = self.cols.get_mut(dir).and_then(|list| list.iter_mut().find(|e| e.is_dir && !e.link && e.name == name)) {
+            e.not_downloaded = cloud;
+        }
+    }
+
     /// Folds an unfolded folder (`rel`, relative to this folder), and everything inside it.
     pub fn fold(&mut self, rel: &str) {
         if !self.expanded.remove(rel) {
             return;
         }
+        let folded = vfs::join(&self.path, rel);
+        self.stop_cloud_checks_where(|dir| vfs::is_within(dir, &folded, false));
         let inside = format!("{rel}/");
         let name_at = |p: &Pane, i: Option<usize>| i.and_then(|c| p.entries.get(c)).map(|e| e.name.clone());
         let (cur, anc) = (name_at(self, self.cursor), name_at(self, self.anchor));
@@ -474,6 +559,8 @@ impl Pane {
     fn prune_tree(&mut self) {
         loop {
             let dirs: HashSet<String> = self.entries.iter().filter(|e| e.is_dir).map(|e| e.name.clone()).collect();
+            let gone: Vec<String> = self.expanded.iter().filter(|r| !dirs.contains(*r)).map(|r| vfs::join(&self.path, r)).collect();
+            self.stop_cloud_checks_where(|dir| gone.iter().any(|g| vfs::is_within(dir, g, false)));
             self.expanded.retain(|r| dirs.contains(r));
             let before = self.entries.len();
             let exp = &self.expanded;
@@ -513,6 +600,15 @@ pub struct Side {
 
 pub struct Panes {
     pub sides: [Side; 2],
+}
+
+impl Panes {
+    /// Stops every tab's work in the background, for a window going away.
+    pub fn stop_background(&self) {
+        for t in self.sides.iter().flat_map(|s| &s.tabs) {
+            t.stop_background();
+        }
+    }
 }
 
 impl Index<usize> for Panes {
@@ -871,6 +967,25 @@ fn display_dir(p: &str) -> String {
     crate::ui::display_path(p)
 }
 
+/// How many items `check_cloud_folders` looks at in one folder before it gives up on it.
+const CLOUD_CHECK_LIMIT: usize = 50_000;
+
+/// The folders in a listing to look inside for cloud-only items: all but links. Those
+/// showing the cloud are looked at again too (it may be one kept from before, see
+/// `keep_clouds`); a cloud-only one is told by its flag, without being opened.
+fn cloud_candidates(list: &[Entry]) -> Vec<String> {
+    list.iter().filter(|e| e.is_dir && !e.link).map(|e| e.name.clone()).collect()
+}
+
+/// Folders in a new listing of a folder keep the cloud they had in `before` (the same
+/// folder as listed before) until they are checked again, so a refresh doesn't flicker.
+fn keep_clouds<'a>(before: impl Iterator<Item = &'a Entry>, list: &mut [Entry]) {
+    let clouded: HashSet<&str> = before.filter(|e| e.is_dir && !e.link && e.not_downloaded).map(|e| e.leaf()).collect();
+    for e in list.iter_mut().filter(|e| e.is_dir && !e.link && clouded.contains(e.name.as_str())) {
+        e.not_downloaded = true;
+    }
+}
+
 pub fn home_path() -> String {
     dirs::home_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or("/".into())
 }
@@ -1222,8 +1337,11 @@ impl App {
             p.size_cancel.store(true, Ordering::Relaxed);
             p.size_cancel = Arc::new(AtomicBool::new(false));
         } else {
-            // a refresh: the column view lists again too
+            // a refresh: the column view lists again too, and every cloud check starts over
+            // (on_listed, on_sub_listed and want_column start what still shows)
             p.cols.clear();
+            p.cloud_checked.clear();
+            p.stop_cloud_checks_where(|_| true);
         }
         p.seq += 1;
         p.quiet_seq = if quiet { Some(p.seq) } else { None };
@@ -1452,7 +1570,7 @@ impl App {
         if remember {
             self.remember_closed(side, &gone);
         }
-        gone.size_cancel.store(true, Ordering::Relaxed);
+        gone.stop_background();
         self.release(gone.conn);
         self.refresh(side);
         self.forget_workspace_if_empty();
@@ -1530,7 +1648,7 @@ impl App {
         let old = std::mem::replace(&mut self.panes.sides[side], Side { tabs: vec![Pane::blank()], cur: 0 });
         for t in old.tabs {
             self.remember_closed(side, &t);
-            t.size_cancel.store(true, Ordering::Relaxed);
+            t.stop_background();
             self.release(t.conn);
         }
         self.forget_workspace_if_empty();
@@ -1625,6 +1743,7 @@ impl App {
         s.cur = s.tabs.iter().position(|t| t.uid == keep_uid).unwrap_or(0);
         for t in gone {
             self.remember_closed(side, &t);
+            t.stop_background();
             self.release(t.conn);
         }
         self.refresh(side);
@@ -2231,7 +2350,17 @@ impl App {
                 Msg::ColListed { uid, path, result } => {
                     if let Some(p) = self.panes.by_uid(uid) {
                         p.cols_pending.remove(&path);
-                        p.cols.insert(path, result.unwrap_or_default());
+                        // the tab's own folder, listed meanwhile, keeps on_listed's listing
+                        if !(path == p.path && p.cols.contains_key(&path)) {
+                            // looked through for the cloud when it shows (see `want_column`); an
+                            // unfolded folder's own check (List view) goes on
+                            let unfolded = p.expanded.iter().any(|rel| vfs::join(&p.path, rel) == path);
+                            if !unfolded {
+                                p.stop_cloud_checks_where(|dir| dir == path);
+                            }
+                            p.cloud_checked.remove(&path);
+                            p.cols.insert(path, result.unwrap_or_default());
+                        }
                     }
                 }
                 Msg::Connected { uid, result, fav, goto } => self.on_connected(uid, result, fav, goto),
@@ -2252,6 +2381,16 @@ impl App {
                     if let Err(e) = result {
                         let text = if e.contains("Finder") || e.contains("couldn't be opened") { e } else { format!("Couldn't open the file.\n\n{e}") };
                         self.show_dialog(Dialog::Message(text));
+                    }
+                }
+                Msg::CloudFolder { uid, dir, check, name, cloud } => {
+                    if let Some(p) = self.panes.by_uid(uid) {
+                        p.cloud_answer(&dir, check, &name, cloud);
+                    }
+                }
+                Msg::CloudCheckDone { uid, dir, check } => {
+                    if let Some(p) = self.panes.by_uid(uid) {
+                        p.cloud_check_done(&dir, check);
                     }
                 }
                 Msg::DirSize { uid, dir, name, size } => {
@@ -2485,9 +2624,22 @@ impl App {
         let mut message = None;
         let mut note_local = None;
         let mut relist: Vec<String> = Vec::new();
+        let mut cloud_check = Vec::new();
         match result {
-            Ok(list) => {
+            Ok(mut list) => {
                 let same = p.path == path;
+                if !p.is_remote() {
+                    cloud_check = cloud_candidates(&list);
+                }
+                if same {
+                    keep_clouds(p.entries.iter().filter(|e| e.depth() == 0), &mut list);
+                } else {
+                    p.stop_cloud_checks_off(&path);
+                    if let Some(column) = p.cols.get(&path) {
+                        // Columns view: a column being opened
+                        keep_clouds(column.iter(), &mut list);
+                    }
+                }
                 p.path = path.clone();
                 p.error = None;
                 p.cols.insert(path.clone(), list.clone());
@@ -2544,6 +2696,9 @@ impl App {
             // folders gone meanwhile fold without a word
             self.list_sub(uid, rel, true);
         }
+        if let Some(path) = &note_local {
+            self.check_cloud_folders(uid, path.clone(), cloud_check);
+        }
         if let Some(path) = note_local {
             self.settings.note_recent(&path);
             self.settings_changed();
@@ -2551,6 +2706,56 @@ impl App {
                 self.calc_sizes(uid, None);
             }
         }
+    }
+
+    /// Looks through folders on this Mac for anything only in the cloud (OneDrive and other
+    /// File Providers), so they show Finder's cloud. `names` are folders in `dir`; each
+    /// answer is sent as it comes. A newer check of `dir` stops it, and so do folding `dir`,
+    /// previewing another folder in Columns view, going where `dir` isn't on the way, and
+    /// closing the tab (see `Pane::cloud_checks`).
+    fn check_cloud_folders(&mut self, uid: u64, dir: String, names: Vec<String>) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let Some(p) = self.panes.by_uid(uid) else { return };
+        if p.is_remote() {
+            return;
+        }
+        if names.is_empty() {
+            // nothing to look through: answers still coming from before are dropped
+            p.stop_cloud_checks_where(|d| d == dir);
+            p.cloud_checked.insert(dir);
+            return;
+        }
+        let (check, cancel) = p.new_cloud_check(&dir);
+        std::thread::spawn(move || {
+            let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let roots = crate::mac::file_provider_roots();
+            let here = real(std::path::Path::new(&dir));
+            let all_kept = crate::mac::in_file_provider(&here, &roots, true);
+            // macOS is asked about each folder only in the home folder (iCloud's Desktop and Documents)
+            let at_home = dirs::home_dir().is_some_and(|home| real(&home) == here);
+            for name in names {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                // not a link (see `cloud_candidates`), so its real path is here's
+                let folder = here.join(&name);
+                if !all_kept && !crate::mac::in_file_provider(&folder, &roots, at_home) {
+                    continue;
+                }
+                let cloud = match crate::mac::holds_cloud_only(&folder, CLOUD_CHECK_LIMIT, &cancel) {
+                    Some(cloud) => cloud,
+                    None if cancel.load(Ordering::Relaxed) => return,
+                    // not a folder any more, or too big to tell: shown without the cloud
+                    None => false,
+                };
+                if tx.send(Msg::CloudFolder { uid, dir: dir.clone(), check, name, cloud }).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            let _ = tx.send(Msg::CloudCheckDone { uid, dir, check });
+        });
     }
 
     /// Works out folder sizes in a tab: the given names, or every folder shown.
@@ -2630,7 +2835,7 @@ impl App {
             return;
         }
         p.sub_tokens.remove(&rel);
-        let list = match result {
+        let mut list = match result {
             Ok(list) => list,
             Err(e) => {
                 p.fold(&rel);
@@ -2643,6 +2848,8 @@ impl App {
             }
         };
         let dirs: Vec<String> = list.iter().filter(|e| e.is_dir).map(|e| format!("{rel}/{}", e.name)).collect();
+        let (cloud_dir, cloud_check) = (vfs::join(&p.path, &rel), cloud_candidates(&list));
+        keep_clouds(p.entries.iter().filter(|e| e.parent_rel() == rel), &mut list);
         p.keep_cursor(|p| {
             // this folder's contents are replaced; what was inside folders now gone goes too
             p.entries.retain(|e| e.parent_rel() != rel);
@@ -2663,6 +2870,7 @@ impl App {
         if auto_sizes && !p.is_remote() {
             self.calc_sizes(uid, Some(dirs));
         }
+        self.check_cloud_folders(uid, cloud_dir, cloud_check);
     }
 
     /// Column view: lists a folder that isn't known yet.
@@ -2670,6 +2878,16 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let p = &mut self.panes[side];
+        let (uid, here) = (p.uid, p.path.clone());
+        if !p.cloud_checks.is_empty() && vfs::parent(path).as_deref() == Some(here.as_str()) {
+            // a preview: the folder previewed before stops being looked through
+            p.stop_cloud_checks_where(|dir| dir != path && vfs::parent(dir).as_deref() == Some(here.as_str()));
+        }
+        if p.column_needs_cloud_check(path) {
+            let folders = cloud_candidates(&p.cols[path]);
+            self.check_cloud_folders(uid, path.to_string(), folders);
+            return;
+        }
         if p.cols.contains_key(path) || p.cols_pending.contains(path) {
             return;
         }
@@ -3672,7 +3890,7 @@ impl App {
             let cur = ws.current[side].min(tabs.len() - 1);
             let old = std::mem::replace(&mut self.panes.sides[side], Side { tabs, cur });
             for t in old.tabs {
-                t.size_cancel.store(true, Ordering::Relaxed);
+                t.stop_background();
                 self.release(t.conn);
             }
         }
@@ -4347,6 +4565,7 @@ impl AppHost {
                 fresh.shared_rev = self.last_shared_rev;
                 fresh.is_secondary = false;
                 fresh.managed_by_host = true;
+                self.root.panes.stop_background();
                 self.root = fresh;
                 self.pending_root_geom = Some((self.root.win_pos, self.root.win_size, self.root.win_maximized));
             }
@@ -4528,6 +4747,89 @@ impl AppHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_folders_are_marked_wherever_shown() {
+        let dir = |name: &str| Entry { name: name.into(), is_dir: true, ..Default::default() };
+        let mut p = Pane::local("/a".into());
+        p.entries = vec![dir("x"), dir("sub"), dir("sub/y"), Entry { name: "x.txt".into(), ..Default::default() }];
+        p.cols.insert("/a/sub".into(), vec![dir("y")]);
+        p.mark_cloud_folder("/a", "x", true);
+        p.mark_cloud_folder("/a/sub", "y", true);
+        let marked: Vec<&str> = p.entries.iter().filter(|e| e.not_downloaded).map(|e| e.name.as_str()).collect();
+        assert_eq!(marked, ["x", "sub/y"]);
+        assert!(p.cols["/a/sub"][0].not_downloaded);
+        // an answer that it is all downloaded takes the cloud away
+        p.mark_cloud_folder("/a", "x", false);
+        assert!(!p.entries[0].not_downloaded);
+        // folders elsewhere are left alone
+        p.mark_cloud_folder("/b", "x", true);
+        assert!(!p.entries[0].not_downloaded);
+        // the root folder
+        let mut root = Pane::local("/".into());
+        root.entries = vec![dir("Users"), dir("Users/me")];
+        root.mark_cloud_folder("/Users", "me", true);
+        assert!(root.entries[1].not_downloaded);
+    }
+
+    #[test]
+    fn cloud_answers_come_only_from_the_latest_check() {
+        let dir = |name: &str| Entry { name: name.into(), is_dir: true, ..Default::default() };
+        let mut p = Pane::local("/o/a".into());
+        p.entries = vec![dir("x")];
+        let (old, old_stop) = p.new_cloud_check("/o/a");
+        let (new, _) = p.new_cloud_check("/o/a");
+        assert!(old_stop.load(Ordering::Relaxed), "a newer check stops the one before");
+        p.cloud_answer("/o/a", old, "x", true);
+        assert!(!p.entries[0].not_downloaded, "a stale answer is dropped");
+        p.cloud_answer("/o/a", new, "x", true);
+        assert!(p.entries[0].not_downloaded);
+        // a finished check is forgotten, and its column isn't looked through again
+        p.cols.insert("/o/a".into(), vec![dir("x")]);
+        assert!(!p.column_needs_cloud_check("/o/a"), "still running");
+        p.cloud_check_done("/o/a", new);
+        assert!(p.cloud_checks.is_empty());
+        assert!(!p.column_needs_cloud_check("/o/a"));
+        // going to a sibling keeps the parent's check (Columns view shows it) and stops the rest;
+        // a column whose check was stopped is looked through again when it shows
+        let (_, parent_stop) = p.new_cloud_check("/o");
+        let (_, own_stop) = p.new_cloud_check("/o/a");
+        let (_, preview_stop) = p.new_cloud_check("/o/a/sub");
+        p.cols.insert("/o/a/sub".into(), vec![dir("deep")]);
+        p.stop_cloud_checks_off("/o/b");
+        assert!(!parent_stop.load(Ordering::Relaxed));
+        assert!(own_stop.load(Ordering::Relaxed) && preview_stop.load(Ordering::Relaxed));
+        assert!(p.cloud_checks.contains_key("/o") && p.cloud_checks.len() == 1);
+        assert!(p.column_needs_cloud_check("/o/a/sub"));
+        assert!(!p.column_needs_cloud_check("/o/c"), "not listed");
+        p.stop_background();
+        assert!(parent_stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn folding_stops_the_cloud_checks_inside() {
+        let dir = |name: &str| Entry { name: name.into(), is_dir: true, ..Default::default() };
+        let mut p = Pane::local("/o".into());
+        p.entries = vec![dir("a"), dir("a/b"), dir("c")];
+        p.expanded.insert("a".into());
+        let (_, here_stop) = p.new_cloud_check("/o");
+        let (_, a_stop) = p.new_cloud_check("/o/a");
+        let (_, b_stop) = p.new_cloud_check("/o/a/b");
+        p.fold("a");
+        assert!(a_stop.load(Ordering::Relaxed) && b_stop.load(Ordering::Relaxed));
+        assert!(!here_stop.load(Ordering::Relaxed));
+        assert_eq!(p.cloud_checks.keys().collect::<Vec<_>>(), ["/o"]);
+    }
+
+    #[test]
+    fn folders_keep_their_cloud_until_checked_again() {
+        let entry = |name: &str, is_dir: bool, link: bool, cloud: bool| Entry { name: name.into(), is_dir, link, not_downloaded: cloud, ..Default::default() };
+        let before = [entry("sub/a", true, false, true), entry("sub/l", true, true, true), entry("sub/f", false, false, true)];
+        let mut list = vec![entry("a", true, false, false), entry("l", true, true, false), entry("f", false, false, false), entry("n", true, false, false)];
+        keep_clouds(before.iter(), &mut list);
+        let kept: Vec<&str> = list.iter().filter(|e| e.not_downloaded).map(|e| e.name.as_str()).collect();
+        assert_eq!(kept, ["a"], "only folders that aren't links");
+    }
 
     fn run_work(work: Work) -> (Res<()>, Output) {
         let (tx, rx) = std::sync::mpsc::channel();

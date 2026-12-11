@@ -488,6 +488,20 @@ fn paint_link_badge(p: &egui::Painter, at: Pos2, k: f32) {
     p.text(r.center(), Align2::CENTER_CENTER, "↗", FontId::proportional(7.0 * k), pal.text);
 }
 
+/// Finder's cloud with a down arrow, for an item only in the cloud (13 × 8 points at k = 1).
+fn paint_cloud(p: &egui::Painter, c: Pos2, k: f32, col: Color32) {
+    const OUTLINE: [(f32, f32); 29] = [
+        (6.5, 1.4), (6.4, 2.4), (5.8, 3.3), (4.9, 4.0), (3.6, 4.1), (-3.9, 4.1), (-5.2, 4.0), (-6.1, 3.3), (-6.5, 2.4), (-6.5, 1.4),
+        (-5.9, 0.5), (-5.0, -0.2), (-4.7, -0.9), (-4.1, -1.5), (-3.4, -1.8), (-3.0, -2.5), (-2.5, -3.1), (-1.8, -3.6), (-1.0, -3.9),
+        (-0.2, -4.1), (0.7, -4.1), (1.5, -3.8), (2.3, -3.4), (3.0, -2.9), (3.5, -2.2), (3.8, -1.5), (4.3, -0.9), (5.5, -0.4), (6.2, 0.4),
+    ];
+    let at = |(x, y): (f32, f32)| c + Vec2::new(x, y) * k;
+    let s = Stroke::new(1.1 * k, col);
+    p.add(egui::Shape::closed_line(OUTLINE.into_iter().map(at).collect(), s));
+    p.line_segment([at((0.1, -1.8)), at((0.1, 2.4))], s);
+    p.add(egui::Shape::line([(-1.7, 0.8), (0.1, 2.6), (1.9, 0.8)].into_iter().map(at).collect(), s));
+}
+
 fn paint_tags(p: &egui::Painter, mut x: f32, y: f32, tags: &[String]) -> f32 {
     for t in tags.iter().take(4) {
         p.circle(Pos2::new(x, y), 4.0, crate::mac::tag_color(t), Stroke::new(1.0, Color32::WHITE));
@@ -2701,7 +2715,15 @@ impl App {
                                 .map(|ed| matches!(&ed.kind, InlineKind::Rename { old, .. } if old == &e.name))
                                 .unwrap_or(false);
                             if !renaming {
-                                let name_clip = if e.tags.is_empty() { layout.name } else { layout.name.with_max_x(layout.name.right() - 6.0 * e.tags.len().min(4) as f32 - 6.0) };
+                                // cloud-only items get Finder's cloud, lined up at the right end of the column
+                                // (left out when the column is too narrow to hold it beside some name)
+                                let tags_w = if e.tags.is_empty() { 0.0 } else { 6.0 * e.tags.len().min(4) as f32 + 6.0 };
+                                let cloud = e.not_downloaded && layout.name.width() >= 40.0 + tags_w;
+                                let name_room = if cloud { layout.name.with_max_x(layout.name.right() - 20.0) } else { layout.name };
+                                if cloud {
+                                    paint_cloud(painter, Pos2::new(layout.name.right() - 10.0, layout.name.center().y), 1.0, dim);
+                                }
+                                let name_clip = if e.tags.is_empty() { name_room } else { name_room.with_max_x((name_room.right() - tags_w).max(name_room.left())) };
                                 painter.with_clip_rect(name_clip).text(Pos2::new(layout.name.left(), layout.name.center().y), Align2::LEFT_CENTER, e.leaf(), f.clone(), name_color);
                                 if !e.tags.is_empty() {
                                     let tx = (layout.name.left() + name_w + 8.0).min(name_clip.right() + 6.0);
@@ -2997,6 +3019,11 @@ impl App {
                                 if e.link {
                                     paint_link_badge(painter, icon_c + Vec2::new(-14.0, 15.0), 1.6);
                                 }
+                                if e.not_downloaded {
+                                    let at = icon_c + Vec2::new(17.0, 15.0);
+                                    painter.circle_filled(at, 10.0, pal.surface);
+                                    paint_cloud(painter, at, 1.2, pal.text_dim);
+                                }
                                 let mut job = egui::text::LayoutJob::simple(e.name.clone(), FontId::proportional(12.0), if selected && is_active { pal.sel_active_text } else { pal.text }, ICON_CELL.x - 8.0);
                                 job.wrap.max_rows = 2;
                                 job.wrap.break_anywhere = true;
@@ -3248,6 +3275,12 @@ impl App {
                         paint_entry_file_icon(painter, tex, ic, 16.0, &e.name);
                     }
                     let name_rect = Rect::from_x_y_ranges(rect.left() + 36.0..=rect.right() - 22.0, rect.y_range());
+                    // the right end holds a folder's chevron or a file's tags; a cloud goes left of them
+                    // (left out when the column is too narrow to hold it beside some name)
+                    let end_used = if e.is_dir { 14.0 } else if e.tags.is_empty() { 4.0 } else { 6.0 * e.tags.len().min(4) as f32 + 8.0 };
+                    let cloud_x = rect.right() - 14.0 - end_used;
+                    let cloud = e.not_downloaded && cloud_x - 10.0 >= name_rect.left() + 40.0;
+                    let name_clip = if cloud { name_rect.with_max_x(cloud_x - 10.0) } else { name_rect };
                     let is_draft = is_current && *i == usize::MAX - 1;
                     let renaming = is_current
                         && !is_draft
@@ -3262,11 +3295,14 @@ impl App {
                         continue;
                     }
                     let color = if e.hidden() { txt.gamma_multiply(0.55) } else { txt };
-                    painter.with_clip_rect(name_rect).text(Pos2::new(name_rect.left(), rect.center().y), Align2::LEFT_CENTER, &e.name, FontId::proportional(13.0), color);
+                    painter.with_clip_rect(name_clip).text(Pos2::new(name_rect.left(), rect.center().y), Align2::LEFT_CENTER, &e.name, FontId::proportional(13.0), color);
                     if e.is_dir {
                         chevron(painter, Pos2::new(rect.right() - 14.0, rect.center().y), false, if strong { pal.sel_active_text } else { pal.text_dim });
                     } else if !e.tags.is_empty() {
                         paint_tags(painter, rect.right() - 14.0 - 6.0 * (e.tags.len().min(4) as f32 - 1.0), rect.center().y, &e.tags);
+                    }
+                    if cloud {
+                        paint_cloud(painter, Pos2::new(cloud_x, rect.center().y), 1.0, if strong { pal.sel_active_dim } else { pal.text_dim });
                     }
                     if is_current {
                         if resp.drag_started() {
@@ -3851,6 +3887,8 @@ impl eframe::App for crate::app::AppHost {
                 self.root.settings.save();
                 self.root.sidebar.save();
                 if !self.extras.is_empty() {
+                    // the window goes away (with no other window it is only hidden, to come back)
+                    self.root.panes.stop_background();
                     let (_, mut promoted) = self.extras.remove(0);
                     promoted.menu = self.root.menu.take();
                     promoted.ns_view = self.root.ns_view.take();
@@ -3922,7 +3960,7 @@ impl eframe::App for crate::app::AppHost {
         }
         if !close_indices.is_empty() {
             for idx in close_indices.into_iter().rev() {
-                self.extras.remove(idx);
+                self.extras.remove(idx).1.panes.stop_background();
             }
             ctx.request_repaint();
             if self.focused > self.extras.len() {

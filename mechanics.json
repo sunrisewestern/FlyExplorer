@@ -73,6 +73,7 @@
     {"name": "toolbar", "group": "look", "value": "customizable buttons in groups (settings.json 'toolbar'); default view, layout | new folder, info, trash, terminal, connect | hidden, mirror, sync", "estimated": true},
     {"name": "templates folder", "group": "files", "value": "~/Library/Application Support/FlyExplorer/Templates; every file in it is a New Document entry; starts with blank Word, Excel and PowerPoint files; Save as Template copies files into it", "estimated": true},
     {"name": "new from template naming", "group": "files", "value": "'untitled.<template extension>', then 'untitled 2.<ext>' …", "estimated": true},
+    {"name": "cloud-only items", "group": "look", "value": "OneDrive and other File Provider items not downloaded show a cloud with a down arrow (List: right end of Name; Icons: badge on the icon; Columns: before chevron or tags); read from SF_DATALESS, downloads nothing; folders too when anything inside at any depth is cloud-only, looked for in the background in File Provider folders only (gives up after 50,000 items per folder)", "estimated": true},
     {"name": "window title", "group": "look", "value": "the workspace the window opened or saved last (kept while tabs change, until another is opened, it is deleted or the window shows no tab any more), else the active pane's current tab; hidden on the window, shown in Mission Control and the Window menu", "estimated": true}
   ]
 }
