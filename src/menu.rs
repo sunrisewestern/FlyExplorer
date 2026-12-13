@@ -159,6 +159,7 @@ impl NativeMenu {
 
         let app_menu = Submenu::new("FlyExplorer", true);
         let _ = app_menu.append(&PredefinedMenuItem::about(Some("About FlyExplorer"), None));
+        add(&app_menu, CheckForUpdates);
         sep(&app_menu);
         add(&app_menu, Settings);
         sep(&app_menu);
@@ -406,11 +407,16 @@ impl NativeMenu {
     pub fn sync_no_windows(&mut self, app: &App) {
         let mut cleared: Vec<String> = Vec::new();
         for t in &mut self.items {
-            let enabled = matches!(t.action, Action::NewWindow | Action::Settings | Action::Connect);
+            let enabled = matches!(t.action, Action::NewWindow | Action::Settings | Action::Connect | Action::CheckForUpdates);
+            // "Checking for Updates…" doesn't stay behind
+            let label = app.menu_label(t.action);
             let chord = app.keymap.keys(t.action).iter().find(|c| accelerator(c).is_some()).copied();
             let accel = chord.map(|(m, k)| crate::actions::chord_to_string(m, k)).unwrap_or_default();
             match &t.entry {
                 Entry::Plain(it) => {
+                    if label != t.label {
+                        it.set_text(amp(&label));
+                    }
                     if enabled != t.enabled {
                         it.set_enabled(enabled);
                     }
@@ -419,14 +425,18 @@ impl NativeMenu {
                     }
                 }
                 Entry::Check(it) => {
+                    if label != t.label {
+                        it.set_text(amp(&label));
+                    }
                     if enabled != t.enabled {
                         it.set_enabled(enabled);
                     }
                 }
             }
             if accel != t.accel && chord.is_none() {
-                cleared.push(t.label.clone());
+                cleared.push(label.clone());
             }
+            t.label = label;
             t.enabled = enabled;
             t.accel = accel;
         }

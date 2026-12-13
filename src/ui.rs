@@ -3851,6 +3851,10 @@ impl eframe::App for crate::app::AppHost {
                     self.reopen_last_window(ctx);
                     self.root.apply_menu_cmd(cmd, ctx);
                 }
+                MenuCmd::Act(Action::CheckForUpdates) if !self.root_visible => {
+                    self.reopen_last_window(ctx);
+                    self.check_for_updates(true);
+                }
                 _ => {
                     if self.focused > 0 {
                         if let Some((_, win)) = self.extras.get_mut(self.focused - 1) {
@@ -3862,6 +3866,8 @@ impl eframe::App for crate::app::AppHost {
                 }
             }
         }
+
+        self.poll_updates();
 
         if !self.root_visible {
             if let Some(mut m) = self.root.menu.take() {
@@ -4142,6 +4148,7 @@ impl App {
         if had_dialog && self.dialog.is_none() {
             ctx.memory_mut(|m| m.stop_text_input());
         }
+        self.typing = self.inline_edit.is_some() || ctx.memory(|m| m.focused().is_some());
         self.finish_pointer(&ctx);
         // the menu bar's shortcuts stay off while a dialog or a text field has the keyboard
         if !self.managed_by_host {

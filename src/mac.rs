@@ -602,6 +602,12 @@ pub fn open_with(app: Option<&Path>, files: &[PathBuf]) -> Res<()> {
     if st.success() { Ok(()) } else { Err("The app couldn't open the file".into()) }
 }
 
+/// Opens a web page in the person's browser.
+pub fn open_page(url: &str) -> Res<()> {
+    let opened = Command::new("/usr/bin/open").arg(url).status().is_ok_and(|st| st.success());
+    if opened { Ok(()) } else { Err(format!("The page couldn't be opened. Its address is {url}")) }
+}
+
 // ------------------------------------------------------------------ Quick Look, Finder, Terminal
 
 pub fn reveal_in_finder(p: &Path) -> Res<()> {

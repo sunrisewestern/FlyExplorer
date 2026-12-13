@@ -23,6 +23,7 @@ mod templates;
 mod theme;
 mod thumbs;
 mod ui;
+mod update;
 mod vfs;
 mod webdav;
 

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- 蓝色圆角矩形背景 -->
+  <rect x="0" y="0" width="1024" height="1024" rx="224" ry="224" fill="#0065FF" />
+
+  <!-- 文件夹背板与标签 -->
+  <path d="M 170 332
+           L 170 242
+           Q 170 178 234 178
+           L 366 178
+           Q 394 178 412 200
+           L 442 234
+           Q 456 248 478 248
+           L 774 248
+           Q 854 248 854 324
+           L 854 332
+           Q 822 304 776 304
+           L 248 304
+           Q 202 304 170 332 Z"
+        fill="#FFFFFF" />
+
+  <!-- 文件夹封面 -->
+  <rect x="170" y="330" width="684" height="516" rx="68" ry="68" fill="#FFFFFF" />
+
+  <!-- 纸飞机与飞行尾迹 -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <line x1="370" y1="628" x2="332" y2="662" stroke="#2040AD" stroke-width="24" />
+    <line x1="386" y1="694" x2="336" y2="738" stroke="#2040AD" stroke-width="24" />
+    <line x1="472" y1="708" x2="436" y2="738" stroke="#2040AD" stroke-width="24" />
+
+    <polygon points="672,408 322,526 426,582 432,672 490,632 574,692"
+             fill="#01CFFE"
+             stroke="#2040AD"
+             stroke-width="24" />
+
+    <polygon points="672,408 426,582 432,672 490,632 472,602"
+             fill="#2040AD" />
+    <line x1="598" y1="468" x2="462" y2="592" stroke="#2040AD" stroke-width="20" />
+  </g>
+</svg>

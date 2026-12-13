@@ -1,5 +1,6 @@
 //! Dialog windows: Connect to Server, New Folder/File, Rename, Delete, name clashes, Go to
-//! Folder, Quick Open, Find, Get Info, Sync, Multi-Rename, Quick Select, Settings, workspaces.
+//! Folder, Quick Open, Find, Get Info, Sync, Multi-Rename, Quick Select, Settings, workspaces,
+//! updates.
 
 use crate::app::{resolve_path, App, Dialog, QoTarget, ToolbarDrag};
 use crate::favorites::{self, Protocol, ENCODINGS, SERVER_COLORS};
@@ -842,6 +843,43 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = false;
             }
         }
+        Dialog::Update(release) => {
+            window("Update Available").show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(egui::RichText::new(format!("FlyExplorer {} is available", release.version)).strong());
+                ui.label(format!("You have {}.", crate::update::CURRENT));
+                if !release.notes.is_empty() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(release.notes.as_str()).wrap());
+                    });
+                    ui.separator();
+                }
+                note(ui, "Download opens the release's page in your browser. Quit FlyExplorer before replacing the app.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Skip This Version").clicked() {
+                        app.settings.skipped_version = release.version.clone();
+                        app.settings_changed();
+                        keep = false;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary("Download…")).clicked() {
+                            app.open_release_page(release.page.clone());
+                            keep = false;
+                        }
+                        if ui.button("Later").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            });
+            // Return does nothing: the daily check can open this at any moment
+            if esc {
+                keep = false;
+            }
+        }
         Dialog::GoToFolder { text } => {
             let mut go = false;
             let p = &app.panes[a];
@@ -1530,71 +1568,79 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.separator();
                 if *tab == 0 {
-                    ui.label(egui::RichText::new("Transfers").strong());
-                    egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                        ui.label("When a name exists");
-                        egui::ComboBox::from_id_salt("policy").selected_text(app.settings.policy.title()).width(200.0).show_ui(ui, |ui| {
-                            for p in Policy::ALL {
-                                ui.selectable_value(&mut app.settings.policy, p, p.title());
-                            }
-                        });
-                        ui.end_row();
-                        ui.label("Failed transfers");
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut app.settings.retry, "Retry");
-                            ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retries).range(1..=20).suffix(" times"));
-                            ui.label("after");
-                            ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retry_delay_secs).range(0..=600).suffix(" s"));
-                        });
-                        ui.end_row();
-                        ui.label("Sync to…");
-                        ui.checkbox(&mut app.settings.sync_rsync, "Use rsync with SFTP servers that have it");
-                        ui.end_row();
-                    });
-                    note(ui, "Before retrying, a dropped FTP or SFTP connection is opened again.");
-                    ui.separator();
-                    ui.label(egui::RichText::new("Browsing").strong());
-                    ui.checkbox(&mut app.settings.show_hidden, "Show hidden files");
-                    if ui.checkbox(&mut app.settings.folders_first, "Keep folders on top when sorting").changed() {
-                        app.resort_all();
-                    }
-                    if ui.checkbox(&mut app.settings.fold_folders, "Fold and unfold folders in List view (disclosure triangles)").changed() && !app.settings.fold_folders {
-                        for p in app.panes.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
-                            p.fold_all();
-                        }
-                    }
-                    ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
-                    ui.checkbox(&mut app.settings.reopen_last_tabs, "Reopen tabs from last session on launch");
-                    ui.checkbox(&mut app.settings.thumbnails, "Show previews of pictures, videos and PDFs in Icon view");
-                    ui.add_enabled_ui(app.settings.thumbnails, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut app.settings.remote_thumbnails, "Also on servers, for files up to");
-                            ui.add_enabled(app.settings.remote_thumbnails, egui::DragValue::new(&mut app.settings.remote_thumb_max_mb).range(1..=2000).suffix(" MB"));
-                        });
-                    });
-                    note(ui, "Previews of files on FTP, SFTP and WebDAV servers download each file once, over a connection of its own.");
-                    ui.separator();
-                    ui.label(egui::RichText::new("Terminal").strong());
-                    egui::Grid::new("settings-term").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                        ui.label("Open folders in");
-                        ui.horizontal(|ui| {
-                            let known = crate::settings::TERMINALS.contains(&app.settings.terminal.as_str());
-                            let shown = if known { app.settings.terminal.clone() } else { "Other…".to_string() };
-                            egui::ComboBox::from_id_salt("terminal").selected_text(shown).width(140.0).show_ui(ui, |ui| {
-                                for t in crate::settings::TERMINALS {
-                                    ui.selectable_value(&mut app.settings.terminal, t.to_string(), t);
-                                }
-                                if ui.selectable_label(!known, "Other…").clicked() && known {
-                                    app.settings.terminal = String::new();
+                    // scrolls when the window is too low for all of it, so Done stays in reach
+                    let room = (ctx.content_rect().height() - 150.0).max(200.0);
+                    egui::ScrollArea::vertical().id_salt("settings-general").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.label(egui::RichText::new("Transfers").strong());
+                        egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                            ui.label("When a name exists");
+                            egui::ComboBox::from_id_salt("policy").selected_text(app.settings.policy.title()).width(200.0).show_ui(ui, |ui| {
+                                for p in Policy::ALL {
+                                    ui.selectable_value(&mut app.settings.policy, p, p.title());
                                 }
                             });
-                            if !known {
-                                ui.add(egui::TextEdit::singleline(&mut app.settings.terminal).hint_text("App name").desired_width(140.0));
-                            }
+                            ui.end_row();
+                            ui.label("Failed transfers");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut app.settings.retry, "Retry");
+                                ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retries).range(1..=20).suffix(" times"));
+                                ui.label("after");
+                                ui.add_enabled(app.settings.retry, egui::DragValue::new(&mut app.settings.retry_delay_secs).range(0..=600).suffix(" s"));
+                            });
+                            ui.end_row();
+                            ui.label("Sync to…");
+                            ui.checkbox(&mut app.settings.sync_rsync, "Use rsync with SFTP servers that have it");
+                            ui.end_row();
                         });
-                        ui.end_row();
+                        note(ui, "Before retrying, a dropped FTP or SFTP connection is opened again.");
+                        ui.separator();
+                        ui.label(egui::RichText::new("Browsing").strong());
+                        ui.checkbox(&mut app.settings.show_hidden, "Show hidden files");
+                        if ui.checkbox(&mut app.settings.folders_first, "Keep folders on top when sorting").changed() {
+                            app.resort_all();
+                        }
+                        if ui.checkbox(&mut app.settings.fold_folders, "Fold and unfold folders in List view (disclosure triangles)").changed() && !app.settings.fold_folders {
+                            for p in app.panes.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+                                p.fold_all();
+                            }
+                        }
+                        ui.checkbox(&mut app.settings.auto_folder_sizes, "Always calculate folder sizes on this Mac");
+                        ui.checkbox(&mut app.settings.reopen_last_tabs, "Reopen tabs from last session on launch");
+                        ui.checkbox(&mut app.settings.thumbnails, "Show previews of pictures, videos and PDFs in Icon view");
+                        ui.add_enabled_ui(app.settings.thumbnails, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut app.settings.remote_thumbnails, "Also on servers, for files up to");
+                                ui.add_enabled(app.settings.remote_thumbnails, egui::DragValue::new(&mut app.settings.remote_thumb_max_mb).range(1..=2000).suffix(" MB"));
+                            });
+                        });
+                        note(ui, "Previews of files on FTP, SFTP and WebDAV servers download each file once, over a connection of its own.");
+                        ui.separator();
+                        ui.label(egui::RichText::new("Terminal").strong());
+                        egui::Grid::new("settings-term").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                            ui.label("Open folders in");
+                            ui.horizontal(|ui| {
+                                let known = crate::settings::TERMINALS.contains(&app.settings.terminal.as_str());
+                                let shown = if known { app.settings.terminal.clone() } else { "Other…".to_string() };
+                                egui::ComboBox::from_id_salt("terminal").selected_text(shown).width(140.0).show_ui(ui, |ui| {
+                                    for t in crate::settings::TERMINALS {
+                                        ui.selectable_value(&mut app.settings.terminal, t.to_string(), t);
+                                    }
+                                    if ui.selectable_label(!known, "Other…").clicked() && known {
+                                        app.settings.terminal = String::new();
+                                    }
+                                });
+                                if !known {
+                                    ui.add(egui::TextEdit::singleline(&mut app.settings.terminal).hint_text("App name").desired_width(140.0));
+                                }
+                            });
+                            ui.end_row();
+                        });
+                        note(ui, "For SFTP tabs the terminal opens an ssh session in the same folder.");
+                        ui.separator();
+                        ui.label(egui::RichText::new("Updates").strong());
+                        ui.checkbox(&mut app.settings.auto_update_check, "Check for updates automatically");
+                        note(ui, &format!("Asks GitHub once a day for a newer version. This is FlyExplorer {}.", crate::update::CURRENT));
                     });
-                    note(ui, "For SFTP tabs the terminal opens an ssh session in the same folder.");
                 } else if *tab == 1 {
                     ui.label(egui::RichText::new("Window").strong());
                     if ui.checkbox(&mut app.settings.liquid_glass, "Liquid Glass translucency (macOS)").changed() {

@@ -76,6 +76,10 @@ Requires **macOS 11.0 or later** (Apple Silicon `arm64` builds provided on GitHu
 
    On macOS 14 and earlier, right-clicking the app and choosing **Open** also works. Each new version you download asks once more.
 
+### Updates
+
+FlyExplorer asks GitHub once a day whether there is a newer release and shows what's new; **Download…** opens the release's page in your browser, where you get and install it as above. Check any time with **FlyExplorer → Check for Updates…**, or turn the daily check off in **Settings → General**.
+
 ---
 
 ## Building from Source
@@ -129,6 +133,7 @@ All shortcuts can be customized in **Settings → Shortcuts**.
 - `src/theme.rs` — Built-in Light/Dark palettes and theme registry
 - `src/mac.rs` — macOS AppKit / Foundation bindings (Liquid Glass, `NSAppearance`, native drag-out, Dock reopen, Keychain, Trash, tags)
 - `src/menu.rs` & `src/actions.rs` — Native macOS menu bar and keymap
+- `src/update.rs` — Check for a newer GitHub release
 - `src/sftp.rs`, `src/ftp.rs`, `src/webdav.rs`, `src/smb.rs`, `src/vfs.rs`, `src/rsync.rs` — Storage backends and sync engine
 - `scripts/package-macos.sh` — Builds `dist/FlyExplorer.app` and `.dmg`, signed with the keychain certificate named by `FLYEXPLORER_SIGN_ID` (default `Local Self-Signed`, so folder permissions survive updates), else ad hoc
 - `.github/workflows/release-macos.yml` — Automated macOS build & release asset workflow

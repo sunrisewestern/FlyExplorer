@@ -296,6 +296,19 @@ folder already there is left as it is by undo, so what was in it before isn't ta
 Permanent deletes, Empty Trash and Sync can't be undone. The menu names the step (“Undo Rename of “a.txt””). Steps that
 need a server are dropped when it is disconnected (rebuild rules, **estimated**).
 
+## Updates
+
+- FlyExplorer → Check for Updates… asks GitHub for the project's latest release (drafts and
+  pre-releases don't count) and says whether it is newer than this version, or why it couldn't
+  check. A newer one is shown with its notes: Download… opens its page in the browser, Later
+  closes, Skip This Version stops the daily check from mentioning that version again. Nothing
+  is downloaded or installed by the app (rebuild choice).
+- The same check runs by itself once a day while a window is open (Settings → General → "Check
+  for updates automatically", on by default; `auto_update_check` in `settings.json`). It only
+  speaks up about a newer version, in the front window, once no text is being typed and no
+  dialog is open; when GitHub gives no usable answer it tries again after an hour (rebuild
+  choices, **estimated**).
+
 ## Not included in this version
 
 S3/AFP/NFS and the other cloud types, archives, a built-in preview pane (Quick Look is used

@@ -200,6 +200,12 @@ pub struct Settings {
     pub remote_thumbnails: bool,
     /// Largest server file downloaded for a thumbnail, in MB.
     pub remote_thumb_max_mb: u32,
+    /// Ask GitHub once a day whether there is a newer release.
+    pub auto_update_check: bool,
+    /// When GitHub last answered, in seconds since 1970 (0: never).
+    pub last_update_check: u64,
+    /// The version the person chose to skip: the automatic check doesn't mention it.
+    pub skipped_version: String,
 }
 
 pub fn default_toolbar() -> Vec<String> {
@@ -260,6 +266,9 @@ impl Default for Settings {
             thumbnails: true,
             remote_thumbnails: true,
             remote_thumb_max_mb: 20,
+            auto_update_check: true,
+            last_update_check: 0,
+            skipped_version: String::new(),
         }
     }
 }

@@ -81,6 +81,7 @@ pub enum Action {
     // app
     SaveWorkspace,
     Settings,
+    CheckForUpdates,
 }
 
 const CMD: Modifiers = Modifiers { alt: false, ctrl: false, shift: false, mac_cmd: true, command: true };
@@ -93,7 +94,7 @@ const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers { alt: false, ctrl: false, shift: true, mac_cmd: false, command: false };
 
 impl Action {
-    pub const ALL: [Action; 70] = [
+    pub const ALL: [Action; 71] = [
         Action::NewWindow,
         Action::CloseWindow,
         Action::NewTab,
@@ -164,6 +165,7 @@ impl Action {
         Action::AddToFavorites,
         Action::SaveWorkspace,
         Action::Settings,
+        Action::CheckForUpdates,
     ];
 
     pub fn label(self) -> &'static str {
@@ -239,6 +241,7 @@ impl Action {
             AddToFavorites => "Add to Favorites",
             SaveWorkspace => "Save Workspace…",
             Settings => "Settings…",
+            CheckForUpdates => "Check for Updates…",
         }
     }
 
@@ -305,7 +308,7 @@ impl Action {
             AddToFavorites => &[(CMD_CTRL, Key::T)],
             SaveWorkspace => &[(CMD_ALT, Key::W)],
             Settings => &[(CMD, Key::Comma)],
-            CloseWindow | PinTab | MakeSymlink | SaveAsTemplate | OpenTemplatesFolder | AutoSizes | KeepFoldersFirst | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar => &[],
+            CloseWindow | PinTab | MakeSymlink | SaveAsTemplate | OpenTemplatesFolder | AutoSizes | KeepFoldersFirst | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar | CheckForUpdates => &[],
         }
     }
 

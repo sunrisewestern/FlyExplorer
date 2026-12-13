@@ -875,6 +875,7 @@ pub enum Dialog {
     QuickSelect { pattern: String },
     Settings { tab: u8, recording: Option<crate::actions::Action>, filter: String },
     SaveWorkspace { name: String },
+    Update(crate::update::Release),
 }
 
 pub struct App {
@@ -961,6 +962,12 @@ pub struct App {
     pub is_secondary: bool,
     pub managed_by_host: bool,
     pub shared_rev: u64,
+    /// Check for Updates was chosen in this window; `AppHost` runs the check.
+    pub want_update_check: bool,
+    /// A check the person asked for is running (set by `AppHost` in every window).
+    pub checking_updates: bool,
+    /// A name or other text was being typed in the last frame.
+    pub typing: bool,
 }
 
 fn display_dir(p: &str) -> String {
@@ -1127,6 +1134,9 @@ impl App {
             is_secondary: !init_global,
             managed_by_host: false,
             shared_rev: 0,
+            want_update_check: false,
+            checking_updates: false,
+            typing: false,
         };
         if init_global && app.screenshot.is_none() {
             crate::mac::watch_navigation(app.ctx.clone());
@@ -2456,6 +2466,10 @@ impl App {
         if self.settings_dirty.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(false) {
             self.settings.save();
             self.settings_dirty = None;
+        }
+        if self.settings_dirty.is_some() {
+            // an idle window draws no frames: ask for the one that saves
+            self.ctx.request_repaint_after(Duration::from_secs(1));
         }
         if !self.managed_by_host && self.session_dirty.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(false) {
             self.save_session();
@@ -3922,7 +3936,7 @@ impl App {
             // an empty panel: only what makes or finds a tab
             return matches!(
                 action,
-                NewWindow | CloseWindow | CloseTab | NewTab | ReopenTab | Connect | Settings | QuickOpen | OpenTemplatesFolder | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
+                NewWindow | CloseWindow | CloseTab | NewTab | ReopenTab | Connect | Settings | CheckForUpdates | QuickOpen | OpenTemplatesFolder | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
             ) && match action {
                 // with no tab open anywhere in the window, ⌘W closes the window
                 CloseTab => self.no_tabs_open(),
@@ -3930,6 +3944,7 @@ impl App {
                 ReopenTab => !self.closed.is_empty(),
                 Undo => !self.undo.is_empty(),
                 Redo => !self.redo.is_empty(),
+                CheckForUpdates => !self.checking_updates,
                 _ => true,
             };
         }
@@ -3956,6 +3971,7 @@ impl App {
             OpenInTerminal => !p.is_remote() || matches!(p.protocol, Some(Protocol::Sftp) | Some(Protocol::Smb)),
             RevealInFinder => local_like,
             CalcSize => p.entries.iter().any(|e| e.is_dir),
+            CheckForUpdates => !self.checking_updates,
             _ => true,
         }
     }
@@ -3994,6 +4010,7 @@ impl App {
             Action::Undo => self.undo_label(),
             Action::Redo => self.redo_label(),
             Action::PinTab if p.pinned => "Unpin Tab".into(),
+            Action::CheckForUpdates if self.checking_updates => "Checking for Updates…".into(),
             Action::ToggleSidebar => if self.settings.sidebar_hidden { "Show Sidebar".into() } else { "Hide Sidebar".into() },
             Action::Copy if n > 0 => what("Copy"),
             Action::Cut if n > 0 => what("Cut"),
@@ -4204,7 +4221,51 @@ impl App {
                 self.dialog = Some(Dialog::SaveWorkspace { name });
             }
             Settings => self.dialog = Some(Dialog::Settings { tab: 0, recording: None, filter: String::new() }),
+            CheckForUpdates => {
+                self.want_update_check = true;
+                self.ctx.request_repaint();
+            }
         }
+    }
+
+    // -------------------------------------------------------------- updates
+
+    /// Tells the person what an update check found. `asked`: they chose Check for Updates, so
+    /// they hear back whatever the answer; the daily check only speaks up about a new version.
+    /// False when that has to wait, as the person is typing or has a dialog open.
+    pub fn on_latest(&mut self, asked: bool, result: &Res<crate::update::Release>) -> bool {
+        let release = match result {
+            Ok(release) => release,
+            Err(e) => {
+                if asked {
+                    self.show_dialog(Dialog::Message(format!("Couldn't check for updates.\n\n{e}")));
+                }
+                return true;
+            }
+        };
+        let wanted = asked || (self.settings.auto_update_check && release.version != self.settings.skipped_version);
+        let tell = wanted && release.is_newer();
+        if tell && !asked && (self.typing || self.inline_edit.is_some() || self.dialog.is_some() || !self.waiting_dialogs.is_empty()) {
+            return false;
+        }
+        self.settings.last_update_check = crate::update::now_secs();
+        self.settings_changed();
+        if tell {
+            self.show_dialog(Dialog::Update(release.clone()));
+        } else if asked {
+            let text = format!("You're up to date.\n\nFlyExplorer {} is the latest version.", crate::update::CURRENT);
+            self.show_dialog(Dialog::Message(text));
+        }
+        true
+    }
+
+    /// Opens a release's page in the browser.
+    pub fn open_release_page(&self, page: String) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Opened { result: crate::mac::open_page(&page) });
+            ctx.request_repaint();
+        });
     }
 
     /// Everything Quick Open can jump to that matches `query`, best first.
@@ -4470,6 +4531,15 @@ pub fn open_connection(f: &Favorite) -> Res<(Box<dyn Vfs>, String)> {
     Ok((v, start))
 }
 
+/// An update check: one for the whole app, whichever windows come and go meanwhile.
+struct UpdateCheck {
+    /// The person chose Check for Updates (else it is the daily check).
+    asked: bool,
+    answer: Receiver<Res<crate::update::Release>>,
+    /// GitHub's answer, until a window has shown it.
+    result: Option<Res<crate::update::Release>>,
+}
+
 /// Owns all open FlyExplorer windows and keeps the app alive when every window is closed.
 pub struct AppHost {
     pub root: App,
@@ -4485,6 +4555,9 @@ pub struct AppHost {
     last_shared_rev: u64,
     pub session_dirty: Option<Instant>,
     pub extras_need_glass: bool,
+    update_check: Option<UpdateCheck>,
+    /// When the daily update check last ran, whether or not GitHub answered.
+    update_tried: Option<Instant>,
 }
 
 impl AppHost {
@@ -4511,6 +4584,8 @@ impl AppHost {
             last_shared_rev,
             session_dirty: None,
             extras_need_glass: false,
+            update_check: None,
+            update_tried: None,
         };
         if screenshot.is_none() && host.root.settings.reopen_last_tabs {
             if let Some(sess) = settings::load_session() {
@@ -4521,6 +4596,73 @@ impl AppHost {
         }
         host.focused = 0;
         host
+    }
+
+    /// Asks GitHub for the latest release, or joins the check that is running. An answer that
+    /// is already in and waiting to be shown may be old: the person asking gets a new one.
+    pub fn check_for_updates(&mut self, asked: bool) {
+        if let Some(check) = self.update_check.as_mut().filter(|check| check.result.is_none()) {
+            check.asked |= asked;
+            return;
+        }
+        let (tx, answer) = channel();
+        let ctx = self.root.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::update::latest());
+            ctx.request_repaint();
+        });
+        self.update_check = Some(UpdateCheck { asked, answer, result: None });
+    }
+
+    /// Starts the update checks that are asked for or due, and shows what they found in the
+    /// front window. With every window closed the answer waits for one. Runs every frame.
+    pub fn poll_updates(&mut self) {
+        let mut asked = false;
+        for win in std::iter::once(&mut self.root).chain(self.extras.iter_mut().map(|(_, win)| win)) {
+            asked |= std::mem::take(&mut win.want_update_check);
+        }
+        if asked {
+            self.check_for_updates(true);
+        }
+        let settings = &self.root.settings;
+        if self.update_check.is_none()
+            && self.root.screenshot.is_none()
+            && self.root_visible
+            && settings.auto_update_check
+            && self.update_tried.is_none_or(|at| at.elapsed() >= crate::update::TRY_AGAIN)
+            && crate::update::due(settings.last_update_check, crate::update::now_secs())
+        {
+            self.update_tried = Some(Instant::now());
+            self.check_for_updates(false);
+        }
+        if let Some(mut check) = self.update_check.take() {
+            if check.result.is_none() {
+                check.result = match check.answer.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("The check stopped unexpectedly.".into())),
+                };
+            }
+            let shown = match &check.result {
+                Some(result) if self.root_visible => self.focused_app_mut().on_latest(check.asked, result),
+                _ => false,
+            };
+            if !shown && check.result.is_some() && !check.asked && !self.root_visible {
+                // it would be old by the time a window opens: the daily check runs again then
+                self.update_tried = None;
+            } else if !shown {
+                if check.result.is_some() && self.root_visible {
+                    // look again soon: closing a dialog or leaving a text field draws no new frame
+                    self.root.ctx.request_repaint_after(Duration::from_secs(1));
+                }
+                self.update_check = Some(check);
+            }
+        }
+        // with every window closed the menu offers the check again: it opens one for the answer
+        let checking = self.root_visible && self.update_check.as_ref().is_some_and(|check| check.asked);
+        for win in std::iter::once(&mut self.root).chain(self.extras.iter_mut().map(|(_, win)| win)) {
+            win.checking_updates = checking;
+        }
     }
 
     pub fn reopen_last_window(&mut self, ctx: &egui::Context) {
@@ -4896,6 +5038,145 @@ mod tests {
         assert_eq!(app.workspace, None);
         app.run_action(Action::CloseTab);
         assert!(app.want_close_window);
+    }
+
+    #[test]
+    fn update_check_speaks_up_only_when_it_should() {
+        use crate::update::{Release, CURRENT};
+        // screenshot mode leaves the person's settings and session alone
+        let png = std::env::temp_dir().join(format!("flyexplorer-update-{}.png", std::process::id()));
+        let fresh = || {
+            let mut app = App::with_ctx_window(egui::Context::default(), Some(png.clone()), false);
+            app.settings.auto_update_check = true;
+            app.settings.skipped_version = String::new();
+            app.settings.last_update_check = 0;
+            app
+        };
+        let release = |version: &str| Ok(Release { version: version.into(), page: String::new(), notes: String::new() });
+        let offline = Err("offline".to_string());
+
+        // ---- the daily check: silent unless there is a new version
+        let mut app = fresh();
+        assert!(app.on_latest(false, &offline));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.settings.last_update_check, 0, "a failed check must not count as today's");
+        assert!(app.on_latest(false, &release(CURRENT)));
+        assert!(app.dialog.is_none());
+        assert!(app.settings.last_update_check > 0);
+        assert!(app.on_latest(false, &release("9999.0.0")));
+        assert!(matches!(&app.dialog, Some(Dialog::Update(r)) if r.version == "9999.0.0"));
+
+        // ---- a skipped version stays quiet, the next one doesn't
+        let mut app = fresh();
+        app.settings.skipped_version = "9999.0.0".into();
+        assert!(app.on_latest(false, &release("9999.0.0")));
+        assert!(app.dialog.is_none());
+        assert!(app.on_latest(false, &release("9999.0.1")));
+        assert!(matches!(app.dialog, Some(Dialog::Update(_))));
+
+        // ---- turned off while GitHub was being asked
+        let mut app = fresh();
+        app.settings.auto_update_check = false;
+        assert!(app.on_latest(false, &release("9999.0.0")));
+        assert!(app.dialog.is_none());
+
+        // ---- typing and open dialogs aren't interrupted: the news waits
+        let mut app = fresh();
+        app.typing = true;
+        assert!(!app.on_latest(false, &release("9999.0.0")));
+        app.typing = false;
+        app.dialog = Some(Dialog::GoToFolder { text: String::new() });
+        assert!(!app.on_latest(false, &release("9999.0.0")));
+        assert!(app.waiting_dialogs.is_empty());
+        assert_eq!(app.settings.last_update_check, 0);
+
+        // ---- Check for Updates always answers, also about a skipped version
+        let mut app = fresh();
+        assert!(app.on_latest(true, &offline));
+        assert!(matches!(&app.dialog, Some(Dialog::Message(m)) if m.contains("offline")));
+        let mut app = fresh();
+        assert!(app.on_latest(true, &release(CURRENT)));
+        assert!(matches!(&app.dialog, Some(Dialog::Message(m)) if m.contains("up to date")));
+        let mut app = fresh();
+        app.settings.skipped_version = "9999.0.0".into();
+        app.settings.auto_update_check = false;
+        assert!(app.on_latest(true, &release("9999.0.0")));
+        assert!(matches!(app.dialog, Some(Dialog::Update(_))));
+    }
+
+    #[test]
+    fn one_update_check_for_all_windows() {
+        let png = std::env::temp_dir().join(format!("flyexplorer-updates-{}.png", std::process::id()));
+        let window = || App::with_ctx_window(egui::Context::default(), Some(png.clone()), false);
+        let root = window();
+        let (tx, answer) = channel();
+        let mut host = AppHost {
+            last_glass: root.settings.liquid_glass,
+            last_theme: root.settings.theme,
+            last_shared_rev: 0,
+            root,
+            root_visible: true,
+            extras: vec![(egui::ViewportId::from_hash_of("second"), window())],
+            next_win_id: 2,
+            focused: 1,
+            quitting: false,
+            pending_root_geom: None,
+            session_dirty: None,
+            extras_need_glass: false,
+            // the daily check is running: nothing here asks GitHub
+            update_check: Some(UpdateCheck { asked: false, answer, result: None }),
+            update_tried: None,
+        };
+        host.poll_updates();
+        assert!(host.root.enabled(Action::CheckForUpdates));
+
+        // ---- asking in a window joins the check that runs, and every window shows it
+        host.extras[0].1.run_action(Action::CheckForUpdates);
+        host.poll_updates();
+        assert!(host.update_check.as_ref().is_some_and(|check| check.asked));
+        assert!(!host.root.enabled(Action::CheckForUpdates));
+        assert_eq!(host.root.menu_label(Action::CheckForUpdates), "Checking for Updates…");
+
+        // ---- the answer waits while every window is closed
+        tx.send(Err("offline".into())).unwrap();
+        host.root_visible = false;
+        host.poll_updates();
+        assert!(host.update_check.is_some());
+        assert!(host.root.enabled(Action::CheckForUpdates));
+
+        // ---- then the front window shows it, once
+        host.root_visible = true;
+        host.poll_updates();
+        assert!(host.update_check.is_none());
+        assert!(host.root.dialog.is_none());
+        assert!(matches!(&host.extras[0].1.dialog, Some(Dialog::Message(m)) if m.contains("offline")));
+        assert!(host.root.enabled(Action::CheckForUpdates));
+
+        // ---- the daily check's answer isn't kept while every window is closed
+        let (tx, answer) = channel();
+        tx.send(Err("offline".into())).unwrap();
+        host.update_check = Some(UpdateCheck { asked: false, answer, result: None });
+        host.update_tried = Some(Instant::now());
+        host.root_visible = false;
+        host.poll_updates();
+        assert!(host.update_check.is_none());
+        assert!(host.update_tried.is_none(), "it has to run again once a window opens");
+
+        // ---- news waits for the dialog in the front window to close
+        host.root_visible = true;
+        for win in [&mut host.root, &mut host.extras[0].1] {
+            win.settings.auto_update_check = true;
+            win.settings.skipped_version = String::new();
+        }
+        let (tx, answer) = channel();
+        tx.send(Ok(crate::update::Release { version: "9999.0.0".into(), page: String::new(), notes: String::new() })).unwrap();
+        host.update_check = Some(UpdateCheck { asked: false, answer, result: None });
+        host.poll_updates();
+        assert!(host.update_check.is_some());
+        host.extras[0].1.dialog = None;
+        host.poll_updates();
+        assert!(matches!(host.extras[0].1.dialog, Some(Dialog::Update(_))));
+        assert!(host.update_check.is_none());
     }
 
     #[test]
