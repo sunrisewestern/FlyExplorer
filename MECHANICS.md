@@ -42,13 +42,31 @@ The sidebar (rebuild, Finder style) is a list of groups kept in `sidebar.json`: 
 (Applications, Desktop, Documents, Downloads, Home to start with), Servers, the person's own
 groups, Workspaces (the saved workspaces, listed by themselves with a green window icon; click
 to open, right-click to update, rename or delete, and "Save Current Tabs…" under them) and
-Locations (the disks, listed by themselves). One click on a row opens it. Groups fold and unfold
+Locations (disks, mounted shares and nearby computers, listed by themselves). One click on a row opens it. Groups fold and unfold
 (remembered), and can be added, renamed, removed (Servers, Workspaces and Locations stay) and
 dragged into a new order; nothing can be put into Workspaces or Locations;
 items drag between and within groups. Folders on this Mac and folders on servers can be added
 (Add to Favorites ⌃⌘T, the path bar's menu, or dragging folders onto the sidebar). The sidebar
 can be resized and hidden (⌃⌘S). A shortcut belongs to one favorite at a time: giving it to
 another takes it away from the first.
+
+Locations lists what Finder would: the startup disk, the other disks, then mounted network shares
+with their own icon and the server's name beside them (the tooltip has the full address, and the
+right-click menu copies it). Volumes macOS hides, such as Recovery, are left out. Everything but
+the startup disk has an eject button, also in its right-click menu. Ejecting a disk takes the
+whole drive; when other volumes are on that drive the app asks whether to eject them all or only
+that one. It is never forced: macOS refuses while files are open, and the app refuses while one of
+its own copies, moves, deletions or syncs works with that volume. Tabs showing an ejected volume
+go to the home folder, in every window, and an SMB tab showing an ejected share goes to the
+server's list of shares. A connection open since before doesn't mount that share again: connect
+anew to open it. When part of a drive stays mounted, the app warns not to unplug it yet.
+
+Network, the last row of Locations, unfolds to the computers nearby that share files, found with
+Bonjour (SMB, SFTP, WebDAV and FTP). Looking starts when it is first unfolded, since macOS may
+then ask to allow finding devices on the local network. A click on a computer connects to the
+saved server with that address, or else opens the Connect dialog filled in; right-click picks
+another protocol. Computers reached only over a VPN don't announce themselves, so they don't
+show here.
 
 SFTP favorites can take a host from `~/.ssh/config`: the Connect dialog lists its hosts, and a
 host that is an alias there connects with its HostName, User, Port, IdentityFile and

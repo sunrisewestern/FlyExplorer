@@ -53,6 +53,7 @@
 - **Customizable Workspace**
   - Drag-and-drop **Customize Toolbar…** dialog with live capsule preview and group dividers.
   - Reorderable sidebar (*Locations*, *Favorites*, *Servers*, *Workspaces*) and saved dual-pane Workspaces.
+  - *Locations* lists disks and mounted network shares with an eject button, and **Network** finds nearby computers that share files.
   - Remappable keyboard shortcuts synced with the native macOS menu bar.
 
 ---
@@ -133,6 +134,7 @@ All shortcuts can be customized in **Settings → Shortcuts**.
 - `src/theme.rs` — Built-in Light/Dark palettes and theme registry
 - `src/mac.rs` — macOS AppKit / Foundation bindings (Liquid Glass, `NSAppearance`, native drag-out, Dock reopen, Keychain, Trash, tags)
 - `src/menu.rs` & `src/actions.rs` — Native macOS menu bar and keymap
+- `src/volumes.rs` & `src/network.rs` — Mounted disks and shares (and ejecting them), and computers found with Bonjour
 - `src/update.rs` — Check for a newer GitHub release
 - `src/sftp.rs`, `src/ftp.rs`, `src/webdav.rs`, `src/smb.rs`, `src/vfs.rs`, `src/rsync.rs` — Storage backends and sync engine
 - `scripts/package-macos.sh` — Builds `dist/FlyExplorer.app` and `.dmg`, signed with the keychain certificate named by `FLYEXPLORER_SIGN_ID` (default `Local Self-Signed`, so folder permissions survive updates), else ad hoc

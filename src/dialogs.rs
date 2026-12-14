@@ -419,6 +419,38 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = false;
             }
         }
+        Dialog::ConfirmEject { volume, others } => {
+            use crate::volumes::Extent;
+            let mut choice = None;
+            window("Eject").show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                let names: Vec<String> = others.iter().map(|v| format!("“{}”", v.name)).collect();
+                let rest = if names.len() == 1 { format!("{} is", names[0]) } else { format!("{} are", names.join(", ")) };
+                ui.add(egui::Label::new(format!("{rest} on the same drive as “{}”. Eject the whole drive?", volume.name)).wrap());
+                note(ui, "Eject the whole drive before unplugging it.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    if ui.button(format!("Only “{}”", volume.name)).clicked() {
+                        choice = Some(Extent::Volume);
+                    }
+                    if ui.button("Eject All").clicked() {
+                        choice = Some(Extent::Drive);
+                    }
+                });
+            });
+            // no ↩: this comes up by itself, maybe while something is being typed
+            if esc || !keep {
+                keep = false;
+                app.stay_on_volume(&volume.path);
+            } else if let Some(extent) = choice {
+                let with: &[_] = if extent == Extent::Drive { others } else { &[] };
+                app.eject(volume.clone(), with, extent);
+                keep = false;
+            }
+        }
         Dialog::ConfirmDeleteWorkspace { index } => {
             let mut ok = false;
             let name = app.workspaces.get(*index).map(|w| w.name.clone()).unwrap_or_default();

@@ -835,6 +835,8 @@ pub enum Dialog {
     /// Move to Trash left these locked items alone: move them anyway?
     ConfirmTrashLocked { conn: Conn, items: Vec<Item> },
     ConfirmRemoveServer { fav: Favorite },
+    /// Other volumes are on the same drive: eject them too?
+    ConfirmEject { volume: crate::volumes::Volume, others: Vec<crate::volumes::Volume> },
     ConfirmDeleteWorkspace { index: usize },
     CustomizeToolbar { items: Vec<String>, drag: Option<ToolbarDrag> },
     Conflict { kind: Kind, items: Vec<Item>, clashes: Vec<String>, src: Conn, src_dir: String, dest: Dest },
@@ -906,7 +908,14 @@ pub struct App {
     pub waiting_dialogs: std::collections::VecDeque<Dialog>,
     pub undo: Vec<UndoEntry>,
     pub redo: Vec<UndoEntry>,
-    pub devices: Vec<(String, String)>,
+    /// The disks and shares in the sidebar's Locations.
+    pub devices: Vec<crate::volumes::Volume>,
+    /// Where the volumes being ejected are mounted, with the one each goes with (or itself).
+    pub ejecting: HashMap<String, String>,
+    /// Volumes ejected from this window, for the tabs of the other windows.
+    pub ejected: Vec<crate::volumes::Volume>,
+    /// Computers found on the network whose address is being looked up, by name.
+    pub resolving: HashSet<String>,
     devices_at: Option<Instant>,
     pub apps_cache: HashMap<String, Vec<crate::mac::AppInfo>>,
     /// App icons for the Open With menu, by app path; None while loading or when there's none.
@@ -968,6 +977,23 @@ pub struct App {
     pub checking_updates: bool,
     /// A name or other text was being typed in the last frame.
     pub typing: bool,
+}
+
+/// Whether a tab shows a folder on a volume: on this Mac, or through an SMB server tab.
+fn shows_volume(p: &Pane, volume: &crate::volumes::Volume) -> bool {
+    !p.blank && !p.connecting() && path_on_volume(p, &p.path, volume)
+}
+
+/// Whether `path`, in the place a tab shows, is on a volume.
+fn path_on_volume(p: &Pane, path: &str, volume: &crate::volumes::Volume) -> bool {
+    if !p.is_remote() {
+        return crate::volumes::is_inside(path, &volume.path);
+    }
+    let (Some(Protocol::Smb), Some(tab), Some(share)) = (p.protocol, &p.server, &volume.server) else { return false };
+    share.is_smb()
+        && !share.share.is_empty()
+        && crate::volumes::same_host(&tab.host, &share.host)
+        && path.trim_start_matches('/').split('/').next().is_some_and(|first| first.to_lowercase() == share.share.to_lowercase())
 }
 
 fn display_dir(p: &str) -> String {
@@ -1092,6 +1118,9 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             devices: Vec::new(),
+            ejecting: HashMap::new(),
+            ejected: Vec::new(),
+            resolving: HashSet::new(),
             devices_at: None,
             apps_cache: HashMap::new(),
             app_icons: HashMap::new(),
@@ -2458,6 +2487,8 @@ impl App {
                     }
                 }
                 Msg::QuickLook { token, result } => self.quick_look_answer(token, result),
+                Msg::Ejected { volume, result } => self.on_ejected(volume, result),
+                Msg::Resolved { side, name, protocol, result } => self.on_resolved(side, name, protocol, result),
             }
         }
         // finished activities disappear after a few seconds
@@ -2919,21 +2950,131 @@ impl App {
             return;
         }
         self.devices_at = Some(Instant::now());
-        let mut list = Vec::new();
-        if let Ok(rd) = std::fs::read_dir("/Volumes") {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let path = e.path();
-                let is_root = std::fs::read_link(&path).map(|t| t == PathBuf::from("/")).unwrap_or(false);
-                let path_s = if is_root { "/".to_string() } else { path.to_string_lossy().to_string() };
-                list.push((name, path_s));
+        self.devices = crate::volumes::list();
+    }
+
+    /// Ejects a disk or disconnects a mounted share, in the background. `others` are the
+    /// volumes known to go with it.
+    pub fn eject(&mut self, volume: crate::volumes::Volume, others: &[crate::volumes::Volume], extent: crate::volumes::Extent) {
+        if !volume.ejectable() || self.ejecting.contains_key(&volume.path) {
+            return;
+        }
+        // reading folders there for their size or cloud mark would keep it busy
+        for v in std::iter::once(&volume).chain(others) {
+            self.ejecting.insert(v.path.clone(), volume.path.clone());
+            for p in self.panes.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter(|p| shows_volume(p, v)) {
+                p.stop_background();
+                p.size_cancel = Arc::new(AtomicBool::new(false));
+                p.sizing.clear();
             }
         }
-        list.sort();
-        self.devices = list;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = crate::volumes::eject(&volume, extent);
+            let _ = tx.send(Msg::Ejected { volume, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// A volume wasn't ejected: lists it again where it shows, which also takes up folder
+    /// sizes and cloud marks again.
+    pub fn stay_on_volume(&mut self, path: &str) {
+        for side in 0..2 {
+            let p = &self.panes[side];
+            if !p.blank && !p.is_remote() && crate::volumes::is_inside(&p.path, path) {
+                self.refresh(side);
+            }
+        }
+    }
+
+    fn on_ejected(&mut self, volume: crate::volumes::Volume, result: Res<crate::volumes::Ejected>) {
+        // this volume and those that were to go with it
+        let asked: Vec<String> = self.ejecting.iter().filter(|(_, lead)| **lead == volume.path).map(|(path, _)| path.clone()).collect();
+        self.ejecting.retain(|_, lead| *lead != volume.path);
+        self.devices_at = None;
+        let left = match &result {
+            Ok(crate::volumes::Ejected::Done { gone, .. }) => asked.into_iter().filter(|path| !gone.iter().any(|v| v.path == *path)).collect(),
+            // the dialog does this when it is cancelled
+            Ok(crate::volumes::Ejected::Shared(_)) => Vec::new(),
+            Err(_) => asked,
+        };
+        for path in left {
+            self.stay_on_volume(&path);
+        }
+        match result {
+            Ok(crate::volumes::Ejected::Done { gone, stuck }) => {
+                let names: Vec<String> = gone.iter().map(|v| format!("“{}”", v.name)).collect();
+                for v in gone {
+                    self.leave_volume(&v);
+                    self.ejected.push(v);
+                }
+                if let Some(why) = stuck {
+                    self.show_dialog(Dialog::Message(format!(
+                        "Don't unplug the drive yet.\n\n{} ejected, but the rest of the drive is still in use.\n\n{why}",
+                        if names.len() == 1 { format!("{} was", names[0]) } else { format!("{} were", names.join(", ")) }
+                    )));
+                }
+            }
+            Ok(crate::volumes::Ejected::Shared(others)) => self.show_dialog(Dialog::ConfirmEject { volume, others }),
+            Err(e) => self.show_dialog(Dialog::Message(format!("“{}” couldn't be ejected. Files on it may still be open.\n\n{e}", volume.name))),
+        }
+    }
+
+    /// Takes every tab off a volume that is gone: tabs on this Mac go home, and server tabs
+    /// showing that share go to the list of shares. They stay connected: disconnecting would
+    /// unmount the server's other shares too.
+    pub fn leave_volume(&mut self, volume: &crate::volumes::Volume) {
+        let gone: Vec<(u64, bool)> = self.panes.all().filter(|p| shows_volume(p, volume)).map(|p| (p.uid, p.is_remote())).collect();
+        for (uid, remote) in gone {
+            let to = if remote { "/".to_string() } else { home_path() };
+            if let Some(p) = self.panes.by_uid(uid) {
+                // nothing to stay on when the new place can't be listed
+                p.entries.clear();
+                p.expanded.clear();
+                p.selected.clear();
+                p.cursor = None;
+            }
+            self.navigate_uid(uid, to, false, None, false);
+        }
+        for p in self.panes.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+            let (back, fwd) = (std::mem::take(&mut p.back), std::mem::take(&mut p.fwd));
+            p.back = back.into_iter().filter(|path| !path_on_volume(p, path, volume)).collect();
+            p.fwd = fwd.into_iter().filter(|path| !path_on_volume(p, path, volume)).collect();
+        }
+    }
+
+    /// Opens a computer found on the network: its saved server when there is one, else the
+    /// Connect dialog, filled in.
+    pub fn open_computer(&mut self, side: usize, computer: crate::network::Computer, protocol: Protocol) {
+        if !self.resolving.insert(computer.name.clone()) {
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = crate::network::resolve(&computer, protocol);
+            let _ = tx.send(Msg::Resolved { side, name: computer.name, protocol, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn on_resolved(&mut self, side: usize, name: String, protocol: Protocol, result: Res<(String, u16)>) {
+        self.resolving.remove(&name);
+        let (host, port) = match result {
+            Ok(found) => found,
+            Err(e) => return self.show_dialog(Dialog::Message(e)),
+        };
+        // 445 is what the usual SMB port setting stands for (see `SmbVfs::host_with_port`)
+        let usual = |port: u16| if protocol == Protocol::Smb && matches!(port, 0 | 445) { protocol.default_port() } else { port };
+        let port = usual(port);
+        if let Some(f) = self.favorites.iter().find(|f| f.protocol == protocol && usual(f.port) == port && crate::volumes::same_host(&f.host, &host)).cloned() {
+            return self.connect_favorite(side, f);
+        }
+        let mut fav = Favorite::new();
+        fav.name = name;
+        fav.protocol = protocol;
+        fav.host = host;
+        fav.port = port;
+        self.show_dialog(Dialog::Connect { fav, save: false, editing: None, pane: side, busy: false, error: None, target: None });
     }
 
     // -------------------------------------------------------------- keyboard
@@ -4294,8 +4435,8 @@ impl App {
         for (n, path) in places {
             add(n, "place", QoTarget::Local(path), 2);
         }
-        for (n, path) in &self.devices {
-            add(n.clone(), "device", QoTarget::Local(path.clone()), 2);
+        for v in &self.devices {
+            add(v.name.clone(), if v.network { "network share" } else { "device" }, QoTarget::Local(v.path.clone()), 2);
         }
         for r in self.settings.recent.iter().take(30) {
             add(crate::ui::display_path(r), "recent folder", QoTarget::Local(r.clone()), 0);
@@ -4831,6 +4972,23 @@ impl AppHost {
                 }
             }
         }
+        // the window that ejected a volume has already left it
+        let mut ejected = Vec::new();
+        for (i, a) in std::iter::once(&mut self.root).chain(self.extras.iter_mut().map(|(_, a)| a)).enumerate() {
+            ejected.extend(a.ejected.drain(..).map(|volume| (i, volume)));
+        }
+        if !ejected.is_empty() {
+            // the windows have drawn this frame already, with the volume still in the sidebar
+            self.root.ctx.request_repaint();
+        }
+        for (from, volume) in &ejected {
+            for (i, a) in std::iter::once(&mut self.root).chain(self.extras.iter_mut().map(|(_, a)| a)).enumerate() {
+                a.devices_at = None;
+                if i != *from {
+                    a.leave_volume(volume);
+                }
+            }
+        }
         let mut src_rev = self.last_shared_rev;
         let mut src_idx: Option<usize> = None;
         if self.root.shared_rev > src_rev {
@@ -5310,5 +5468,78 @@ mod tests {
         assert_eq!(group_label(&p.entries[0], GroupBy::Kind, &p).1, "Documents");
         assert_eq!(group_label(&p.entries[0], GroupBy::Size, &p).1, "Medium (1–100 MB)");
         assert_eq!(group_label(&p.entries[2], GroupBy::NameInitial, &p).1, "Z");
+    }
+
+    #[test]
+    fn ejecting_takes_tabs_off_the_volume() {
+        use crate::volumes::{Ejected, Extent, Volume};
+        let png = std::env::temp_dir().join(format!("flyexplorer-eject-{}.png", std::process::id()));
+        let mut app = App::with_ctx_window(egui::Context::default(), Some(png), false);
+        app.favorites.clear();
+        let usb = Volume::fake("USB", "/Volumes/USB", None);
+
+        // ---- a tab on the disk goes home, one on a disk with a similar name stays
+        let mut inside = Pane::local("/Volumes/USB/photos".into());
+        inside.back = vec!["/Volumes/USB".into(), "/Users".into()];
+        let inside = app.add_tab(0, inside);
+        let beside = app.add_tab(0, Pane::local("/Volumes/USB 1".into()));
+        app.on_ejected(usb.clone(), Ok(Ejected::Done { gone: vec![usb.clone()], stuck: None }));
+        let heading = |app: &mut App, uid: u64| app.panes.by_uid(uid).unwrap().loading.clone();
+        assert!(heading(&mut app, inside).is_some());
+        assert_eq!(app.panes.by_uid(inside).unwrap().back, ["/Users"]);
+        assert!(heading(&mut app, beside).is_none());
+        assert_eq!(app.ejected, [usb.clone()], "the other windows aren't told");
+        assert!(app.dialog.is_none());
+
+        // ---- a server tab showing an ejected share goes to the shares, and neither it nor one
+        // on another share disconnects (that would unmount the server's other shares)
+        let share = Volume::fake("Media", "/Volumes/Media", Some(("NAS.local", "Media")));
+        let tab = |path: &str| {
+            let mut p = Pane::local(path.into());
+            p.protocol = Some(Protocol::Smb);
+            p.on_server = true;
+            p.server = Some(Favorite { host: "nas".into(), protocol: Protocol::Smb, ..Favorite::new() });
+            p
+        };
+        let shown = app.add_tab(0, tab("/media/films"));
+        let mut other = tab("/Backup");
+        other.back = vec!["/".into(), "/Media/films".into()];
+        let other = app.add_tab(0, other);
+        app.leave_volume(&share);
+        assert!(heading(&mut app, shown).is_some() && app.panes.by_uid(shown).unwrap().is_remote());
+        assert!(heading(&mut app, other).is_none());
+        assert_eq!(app.panes.by_uid(other).unwrap().back, ["/"], "Back would open the ejected share");
+
+        // ---- only part of the drive went: warns before it is unplugged
+        app.on_ejected(usb.clone(), Ok(Ejected::Done { gone: vec![usb.clone()], stuck: Some("in use".into()) }));
+        assert!(matches!(app.dialog.take(), Some(Dialog::Message(m)) if m.contains("Don't unplug")));
+
+        // ---- others on the drive: asks; refused: says why, and it can be tried again
+        app.ejecting.insert(usb.path.clone(), usb.path.clone());
+        app.ejecting.insert("/Volumes/USB 2".into(), usb.path.clone());
+        app.on_ejected(usb.clone(), Ok(Ejected::Shared(vec![Volume::fake("USB 2", "/Volumes/USB 2", None)])));
+        assert!(matches!(app.dialog.take(), Some(Dialog::ConfirmEject { .. })));
+        app.on_ejected(usb.clone(), Err("in use".into()));
+        assert!(matches!(app.dialog.take(), Some(Dialog::Message(m)) if m.contains("USB") && m.contains("in use")));
+        assert!(app.ejecting.is_empty());
+
+        // ---- the startup disk is never ejected
+        app.eject(Volume::fake("Macintosh HD", "/", None), &[], Extent::Ask);
+        assert!(app.ejecting.is_empty());
+    }
+
+    #[test]
+    fn a_computer_found_nearby_fills_in_the_connect_dialog() {
+        let png = std::env::temp_dir().join(format!("flyexplorer-nearby-{}.png", std::process::id()));
+        let mut app = App::with_ctx_window(egui::Context::default(), Some(png), false);
+        app.favorites.clear();
+        app.on_resolved(1, "Attic".into(), Protocol::Sftp, Ok(("attic.local".into(), 2222)));
+        let Some(Dialog::Connect { fav, pane, save, .. }) = app.dialog.take() else { panic!("no Connect dialog") };
+        assert_eq!((fav.name.as_str(), fav.host.as_str(), fav.port, fav.protocol), ("Attic", "attic.local", 2222, Protocol::Sftp));
+        assert!(pane == 1 && !save);
+        app.on_resolved(0, "Attic".into(), Protocol::Smb, Ok(("attic.local".into(), 445)));
+        assert!(matches!(app.dialog.take(), Some(Dialog::Connect { fav, .. }) if fav.port == Protocol::Smb.default_port()));
+        app.on_resolved(0, "Attic".into(), Protocol::Smb, Err("asleep".into()));
+        assert!(matches!(app.dialog.take(), Some(Dialog::Message(m)) if m == "asleep"));
     }
 }

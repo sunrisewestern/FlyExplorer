@@ -69,8 +69,18 @@ cat > "$APP/Contents/Info.plist" <<EOF
 	<string>11.0</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>FlyExplorer asks Finder for Get Info windows and opens folders in your terminal app.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_smb._tcp</string>
+		<string>_sftp-ssh._tcp</string>
+		<string>_webdavs._tcp</string>
+		<string>_webdav._tcp</string>
+		<string>_ftp._tcp</string>
+	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>FlyExplorer finds computers on your network that share files, and connects to your servers.</string>
 </dict>
 </plist>
 EOF

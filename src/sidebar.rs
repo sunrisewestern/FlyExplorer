@@ -1,6 +1,6 @@
 //! The sidebar's contents: groups the person can fold, rename, add and reorder, holding
 //! folders on this Mac, saved servers and folders on servers. The "Locations" group lists
-//! the disks by itself. Kept in sidebar.json; server details stay in favorites.json.
+//! the disks, mounted shares and nearby computers by itself. Kept in sidebar.json; server details stay in favorites.json.
 
 use crate::favorites::{app_dir, Favorite};
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ pub enum GroupKind {
     Custom,
     /// Where new saved servers go.
     Servers,
-    /// The disks on this Mac, listed automatically.
+    /// The disks and mounted shares, and the computers nearby, listed automatically.
     Devices,
     /// The saved workspaces, listed automatically.
     Workspaces,
@@ -88,6 +88,9 @@ pub struct Group {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Sidebar {
     pub groups: Vec<Group>,
+    /// Network (in Locations) is unfolded and shows the computers found nearby.
+    #[serde(default)]
+    pub network_open: bool,
 }
 
 impl Sidebar {
@@ -135,7 +138,7 @@ impl Sidebar {
             groups.push(Group { id: 10 + i as u64, name: n, kind: GroupKind::Custom, items: Vec::new(), collapsed });
         }
         groups.push(Group { id: 4, name: "Workspaces".into(), kind: GroupKind::Workspaces, items: Vec::new(), collapsed: false });
-        Sidebar { groups }
+        Sidebar { groups, network_open: false }
     }
 
     /// Drops servers that no longer exist and lists new ones (in the group their `group`

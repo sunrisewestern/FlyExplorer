@@ -198,6 +198,9 @@ pub enum Ic {
     Apps,
     Folder,
     Disk,
+    NetDisk,
+    Computer,
+    Eject,
     Sync,
     Refresh,
     Find,
@@ -422,6 +425,23 @@ fn icon(p: &egui::Painter, c: Pos2, ic: Ic, col: Color32) {
             p.rect_stroke(r(16.0, 10.0), CornerRadius::same(2), thin, StrokeKind::Middle);
             p.circle_filled(c + Vec2::new(5.0, 2.0), 1.1, col);
             p.line_segment([c + Vec2::new(-8.0, -1.0), c + Vec2::new(8.0, -1.0)], Stroke::new(1.0, col.gamma_multiply(0.5)));
+        }
+        Ic::NetDisk => {
+            // a disk on a network cable
+            p.rect_stroke(Rect::from_center_size(c + Vec2::new(0.0, -2.5), Vec2::new(16.0, 8.5)), CornerRadius::same(2), thin, StrokeKind::Middle);
+            p.circle_filled(c + Vec2::new(5.0, -0.8), 1.1, col);
+            p.line_segment([c + Vec2::new(0.0, 1.75), c + Vec2::new(0.0, 6.0)], thin);
+            p.line_segment([c + Vec2::new(-7.0, 6.0), c + Vec2::new(7.0, 6.0)], thin);
+            p.circle_filled(c + Vec2::new(0.0, 6.0), 1.8, col);
+        }
+        Ic::Computer => {
+            p.rect_stroke(Rect::from_center_size(c + Vec2::new(0.0, -1.5), Vec2::new(15.0, 10.0)), CornerRadius::same(2), thin, StrokeKind::Middle);
+            p.line_segment([c + Vec2::new(0.0, 3.5), c + Vec2::new(0.0, 6.5)], thin);
+            p.line_segment([c + Vec2::new(-3.5, 6.5), c + Vec2::new(3.5, 6.5)], thin);
+        }
+        Ic::Eject => {
+            p.add(egui::Shape::convex_polygon(vec![c + Vec2::new(0.0, -4.5), c + Vec2::new(4.5, 1.0), c + Vec2::new(-4.5, 1.0)], col, Stroke::NONE));
+            p.line_segment([c + Vec2::new(-4.5, 3.6), c + Vec2::new(4.5, 3.6)], Stroke::new(1.6, col));
         }
         Ic::Pin => {
             p.line_segment([c + Vec2::new(-3.2, -4.8), c + Vec2::new(3.2, -4.8)], thin);
@@ -1030,6 +1050,9 @@ impl App {
         enum Do {
             Open(usize, usize, Option<usize>),
             OpenDevice(String, Option<usize>),
+            Eject(crate::volumes::Volume),
+            ToggleNetwork,
+            OpenComputer(crate::network::Computer, crate::favorites::Protocol),
             Toggle(usize),
             Remove(usize, usize),
             Rename(usize, usize),
@@ -1137,11 +1160,35 @@ impl App {
                     continue;
                 }
                 if g.kind == GroupKind::Devices {
-                    for (name, path) in &app.devices {
+                    for v in &app.devices {
+                        let path = &v.path;
                         let current = !app.panes[a].is_remote() && !app.panes[a].blank && app.panes[a].path == *path;
-                        let resp = side_row(ui, current, name, "", |p, c| icon(p, c, Ic::Disk, pal.side_icon));
+                        let host = v.server.as_ref().map(|s| s.host.as_str()).unwrap_or("");
+                        let look = RowLook { note: host, room: if v.ejectable() { 22.0 } else { 0.0 }, ..Default::default() };
+                        let resp = side_row_with(ui, current, &v.name, look, |p, c| icon(p, c, if v.network { Ic::NetDisk } else { Ic::Disk }, pal.side_icon));
                         list_rows.push((resp.rect, gi));
-                        if resp.clicked() {
+                        let busy = app.ejecting.contains_key(path);
+                        let mut eject_clicked = false;
+                        if v.ejectable() {
+                            let b = Rect::from_center_size(Pos2::new(resp.rect.right() - 24.0, resp.rect.center().y), Vec2::splat(20.0));
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test-eject").with(path), b));
+                            let r = ui.interact(b, ui.scope_id().with(("eject-volume", path)), Sense::click());
+                            if r.hovered() && !busy {
+                                ui.painter().rect_filled(b, CornerRadius::same(5), pal.surface_active);
+                            }
+                            icon(ui.painter(), b.center(), Ic::Eject, if busy { pal.tool_disabled } else { pal.text_dim });
+                            let r = r.on_hover_text(if busy { format!("Ejecting “{}”…", v.name) } else { format!("Eject “{}”", v.name) });
+                            if r.clicked() {
+                                eject_clicked = true;
+                                todo.push(Do::Eject(v.clone()));
+                            }
+                        }
+                        let resp = resp.on_hover_text(match &v.server {
+                            Some(s) => format!("{}\n{path}", s.address),
+                            None => path.clone(),
+                        });
+                        if resp.clicked() && !eject_clicked {
                             let mods = ui.input(|i| i.modifiers);
                             todo.push(Do::OpenDevice(path.clone(), mods.command.then_some(a)));
                         }
@@ -1158,11 +1205,69 @@ impl App {
                                 todo.push(Do::Reveal(path.clone()));
                                 ui.close();
                             }
+                            if let Some(s) = &v.server {
+                                if ui.button("Copy Server Address").clicked() {
+                                    todo.push(Do::CopyText(s.address.clone()));
+                                    ui.close();
+                                }
+                            }
+                            if v.ejectable() {
+                                ui.separator();
+                                if ui.add_enabled(!busy, egui::Button::new(format!("Eject “{}”", v.name))).clicked() {
+                                    todo.push(Do::Eject(v.clone()));
+                                    ui.close();
+                                }
+                            }
                         });
                     }
-                    if app.devices.is_empty() {
-                        let r = ui.label(egui::RichText::new("     No disks").size(11.5).color(pal.text_dim)).rect;
-                        list_rows.push((r, gi));
+                    // computers nearby; looking for them starts when this is first unfolded
+                    let open = app.sidebar.network_open;
+                    let resp = side_row_with(ui, false, "Network", RowLook { room: 22.0, ..Default::default() }, |p, c| icon(p, c, Ic::Globe, pal.side_icon));
+                    chevron(ui.painter(), Pos2::new(resp.rect.right() - 24.0, resp.rect.center().y), open, pal.text_dim);
+                    list_rows.push((resp.rect, gi));
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test-network-row"), resp.rect));
+                    if resp.on_hover_text("Computers sharing files on your local network").clicked() {
+                        todo.push(Do::ToggleNetwork);
+                    }
+                    if open {
+                        let mut line = |ui: &mut egui::Ui, text: &str| {
+                            let left = 66.0;
+                            let label = egui::Label::new(egui::RichText::new(text).size(11.5).color(pal.text_dim)).wrap().selectable(false);
+                            let r = ui.horizontal(|ui| {
+                                ui.add_space(left);
+                                ui.allocate_ui(Vec2::new((ui.available_width() - 12.0).max(40.0), 0.0), |ui| ui.add(label));
+                            });
+                            list_rows.push((r.response.rect, gi));
+                        };
+                        match crate::network::nearby(ui.ctx()) {
+                            crate::network::Nearby::Looking => line(ui, "Looking…"),
+                            crate::network::Nearby::Problem(text) => line(ui, &text),
+                            crate::network::Nearby::Found(list) if list.is_empty() => line(ui, "No computers found"),
+                            crate::network::Nearby::Found(list) => {
+                                for c in list {
+                                    let looking_up = app.resolving.contains(&c.name);
+                                    let look = RowLook { indent: 18.0, note: if looking_up { "…" } else { "" }, ..Default::default() };
+                                    let resp = side_row_with(ui, false, &c.name, look, |p, at| icon(p, at, Ic::Computer, pal.side_icon));
+                                    list_rows.push((resp.rect, gi));
+                                    #[cfg(test)]
+                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test-computer").with(&c.name), resp.rect));
+                                    let ways: Vec<&str> = c.protocols.iter().map(|p| p.title()).collect();
+                                    let resp = resp.on_hover_text(format!("{} · {}", c.name, ways.join(", ")));
+                                    if resp.clicked() {
+                                        todo.push(Do::OpenComputer(c.clone(), c.protocols[0]));
+                                    }
+                                    resp.context_menu(|ui| {
+                                        for p in &c.protocols {
+                                            if ui.button(format!("Connect with {}", p.title())).clicked() {
+                                                todo.push(Do::OpenComputer(c.clone(), *p));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1393,6 +1498,12 @@ impl App {
                     Some(p) => self.open_local_tab(p, path),
                     None => self.go_local(a, path),
                 },
+                Do::Eject(volume) => self.eject(volume, &[], crate::volumes::Extent::Ask),
+                Do::ToggleNetwork => {
+                    self.sidebar.network_open = !self.sidebar.network_open;
+                    self.save_sidebar();
+                }
+                Do::OpenComputer(computer, protocol) => self.open_computer(a, computer, protocol),
                 Do::Toggle(g) => {
                     if let Some(x) = self.sidebar.groups.get_mut(g) {
                         x.collapsed = !x.collapsed;
@@ -1736,24 +1847,53 @@ fn folder_icon(path: &str) -> Ic {
 
 /// One sidebar row: icon, name, an optional hint at the right.
 fn side_row(ui: &mut egui::Ui, selected: bool, label: &str, hint: &str, paint_icon: impl FnOnce(&egui::Painter, Pos2)) -> egui::Response {
+    side_row_with(ui, selected, label, RowLook { hint, ..Default::default() }, paint_icon)
+}
+
+/// The optional parts of a sidebar row.
+#[derive(Default)]
+struct RowLook<'a> {
+    /// Small text at the right end.
+    hint: &'a str,
+    /// Dimmed text after the name.
+    note: &'a str,
+    /// How far the row is pushed in.
+    indent: f32,
+    /// Width kept free at the right end for a button.
+    room: f32,
+}
+
+fn side_row_with(ui: &mut egui::Ui, selected: bool, label: &str, look: RowLook, paint_icon: impl FnOnce(&egui::Painter, Pos2)) -> egui::Response {
+    let RowLook { hint, note, indent, room } = look;
     let pal = crate::theme::palette();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     let pill = rect.shrink2(Vec2::new(10.0, 1.0));
     if selected {
         painter.rect_filled(pill, CornerRadius::same(7), pal.surface_active);
-    } else if resp.hovered() {
+    } else if resp.hovered() || (room > 0.0 && resp.contains_pointer()) {
         painter.rect_filled(pill, CornerRadius::same(7), pal.surface_hover);
     }
-    paint_icon(&painter, Pos2::new(rect.left() + 30.0, rect.center().y));
-    let right = if hint.is_empty() { rect.right() - 12.0 } else { rect.right() - 52.0 };
-    painter.with_clip_rect(Rect::from_x_y_ranges(rect.left()..=right, rect.y_range())).text(
-        Pos2::new(rect.left() + 48.0, rect.center().y),
+    paint_icon(&painter, Pos2::new(rect.left() + indent + 30.0, rect.center().y));
+    let right = if hint.is_empty() { rect.right() - 12.0 - room } else { rect.right() - 52.0 };
+    let clipped = painter.with_clip_rect(Rect::from_x_y_ranges(rect.left()..=right, rect.y_range()));
+    let name = clipped.text(
+        Pos2::new(rect.left() + indent + 48.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
         pal.text,
     );
+    if !note.is_empty() {
+        let left = name.right() + 6.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(note.to_string(), FontId::proportional(10.5), pal.text_dim);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
+        let galley = clipped.layout_job(job);
+        // too little room for more than the "…"
+        if right - left > 16.0 {
+            clipped.galley(Pos2::new(left, rect.center().y + 0.5 - galley.size().y / 2.0), galley, pal.text_dim);
+        }
+    }
     if !hint.is_empty() {
         painter.text(Pos2::new(rect.right() - 18.0, rect.center().y), Align2::RIGHT_CENTER, hint, FontId::proportional(10.5), pal.text_dim);
     }
@@ -4707,6 +4847,50 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         assert!(!ctx.global_style().visuals.dark_mode);
 
+        locations_eject_and_network(&ctx, &mut app);
         busy_connections_and_background_errors(&ctx, &mut app);
+    }
+
+    /// Part of `window_interactions` (one test, as both need HOME).
+    fn locations_eject_and_network(ctx: &egui::Context, app: &mut App) {
+        use crate::volumes::Volume;
+        let spot = |ctx: &egui::Context, id: egui::Id| ctx.data(|d| d.get_temp::<Rect>(id));
+        app.settings.sidebar_hidden = false;
+        app.dialog = None;
+        // one real refresh, so that the pretend disk stays for the next 3 seconds
+        frame(ctx, app, vec![]);
+        assert_eq!(app.devices[0].path, "/");
+        assert!(spot(ctx, egui::Id::unique("test-eject").with("/")).is_none(), "the startup disk offers Eject");
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+        frame(ctx, app, vec![]);
+
+        // ---- the eject button ejects, and doesn't open the disk
+        let disk = std::env::temp_dir().join(format!("flyexplorer-ui-test-{}/work", std::process::id())).to_string_lossy().to_string();
+        app.devices.insert(1, Volume::fake("USB", &disk, Some(("nas.local", "USB"))));
+        app.active = 0;
+        app.open_local_tab(0, format!("{disk}/a"));
+        assert!(wait(ctx, app, |a| a.panes[0].loading.is_none()));
+        assert!(app.panes[0].path.ends_with("/work/a"));
+        let button = spot(ctx, egui::Id::unique("test-eject").with(&disk)).expect("an eject button");
+        click(ctx, app, button.center());
+        assert!(wait(ctx, app, |a| a.ejected.len() == 1 && a.panes[0].loading.is_none()), "not ejected");
+        assert_eq!(app.panes[0].path, crate::app::home_path());
+        assert!(app.dialog.is_none() && app.ejecting.is_empty());
+        app.ejected.clear();
+
+        // ---- Network unfolds to the computers found, and folds again
+        crate::network::pretend(&[("Fly test NAS", crate::favorites::Protocol::Smb)]);
+        let computer = egui::Id::unique("test-computer").with("Fly test NAS");
+        assert!(spot(ctx, computer).is_none());
+        let network = spot(ctx, egui::Id::unique("test-network-row")).expect("a Network row");
+        click(ctx, app, network.center());
+        assert!(app.sidebar.network_open);
+        let row = spot(ctx, computer).expect("the computer is listed");
+        assert!(row.top() >= network.bottom() - 1.0);
+        click(ctx, app, row.center());
+        assert!(app.resolving.contains("Fly test NAS"));
+        let network = spot(ctx, egui::Id::unique("test-network-row")).unwrap();
+        click(ctx, app, network.center());
+        assert!(!app.sidebar.network_open);
     }
 }

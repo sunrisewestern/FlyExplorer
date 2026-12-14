@@ -6,7 +6,7 @@ use crate::settings::Policy;
 use crate::vfs::{self, join, Entry, Info, Res, Vfs};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -48,6 +48,10 @@ pub enum Msg {
     QuickLook { token: u64, result: Res<Vec<PathBuf>> },
     /// Where copied items on a mounted share are on this Mac, for the system clipboard.
     ClipPaths { token: u64, paths: Vec<PathBuf> },
+    /// A volume was asked to be ejected.
+    Ejected { volume: crate::volumes::Volume, result: Res<crate::volumes::Ejected> },
+    /// Where a computer found on the network can be reached.
+    Resolved { side: usize, name: String, protocol: crate::favorites::Protocol, result: Res<(String, u16)> },
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +160,29 @@ pub struct Output {
 }
 
 impl Op {
+    /// Adds the places this step works on.
+    fn places<'a>(&'a self, out: &mut Vec<Place<'a>>) {
+        match self {
+            Op::Rename { conn, from, to } | Op::RenameLocked { conn, from, to, .. } => out.extend([Place::item(conn, from), Place::item(conn, to)]),
+            Op::Mkdir { conn, path }
+            | Op::RemoveEmptyDir { conn, path }
+            | Op::CreateFile { conn, path }
+            | Op::CreateFromTemplate { conn, path, .. }
+            | Op::RemoveTree { conn, path, .. }
+            | Op::Trash { conn, path }
+            | Op::Symlink { conn, path, .. }
+            | Op::Alias { conn, path, .. }
+            | Op::SetMode { conn, path, .. }
+            | Op::SetOwner { conn, path, .. }
+            | Op::SetTags { conn, path, .. } => out.push(Place::item(conn, path)),
+            Op::EmptyTrash => {}
+            Op::Transfer { src, items, dst, dst_dir, .. } => {
+                out.extend(items.iter().map(|it| Place::item(src, &it.path)));
+                out.push(Place::folder(dst, dst_dir));
+            }
+        }
+    }
+
     /// Whether this step works on `conn`.
     pub fn uses(&self, c: &Conn) -> bool {
         match self {
@@ -216,8 +243,142 @@ impl Run<'_> {
     }
 }
 
+/// What running jobs work with and what is being ejected, in every window. Between two files
+/// a copy has nothing open, so macOS alone wouldn't keep its disk from being ejected.
+struct Disks {
+    /// Folders and files on this Mac (and mounted shares) by job, each job with its own number.
+    working: Vec<(u64, Vec<PathBuf>)>,
+    ejecting: Vec<crate::volumes::Volume>,
+}
+
+static DISKS: Mutex<Disks> = Mutex::new(Disks { working: Vec::new(), ejecting: Vec::new() });
+static NEXT_WORKING: AtomicU64 = AtomicU64::new(1);
+
+fn disks() -> std::sync::MutexGuard<'static, Disks> {
+    DISKS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Keeps a job's places in `DISKS` while it runs.
+struct Working(u64);
+
+impl Working {
+    /// Fails when one of the places is being ejected.
+    fn new(work: &Work) -> Res<Self> {
+        let places = work.places();
+        let mut disks = disks();
+        if let Some(name) = places.iter().find_map(|place| crate::volumes::name_holding(&disks.ejecting, place)) {
+            return Err(format!("“{name}” is being ejected."));
+        }
+        let id = NEXT_WORKING.fetch_add(1, Ordering::Relaxed);
+        disks.working.push((id, places));
+        Ok(Working(id))
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        disks().working.retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Keeps jobs off volumes while they are ejected.
+#[derive(Debug)]
+pub struct Claim(Vec<String>);
+
+/// Claims volumes for ejecting. Fails while a job works with one of them.
+pub fn claim(volumes: &[crate::volumes::Volume]) -> Res<Claim> {
+    let mut disks = disks();
+    if let Some(name) = disks.working.iter().flat_map(|(_, places)| places).find_map(|place| crate::volumes::name_holding(volumes, place)) {
+        return Err(format!("FlyExplorer is still working with files on “{name}”. Wait until it is done, or stop it first."));
+    }
+    if let Some(v) = volumes.iter().find(|v| disks.ejecting.iter().any(|e| e.path == v.path)) {
+        return Err(format!("“{}” is already being ejected.", v.name));
+    }
+    disks.ejecting.extend(volumes.iter().cloned());
+    Ok(Claim(volumes.iter().map(|v| v.path.clone()).collect()))
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        disks().ejecting.retain(|v| !self.0.contains(&v.path));
+    }
+}
+
+impl Work {
+    /// The places on this Mac this work reads or changes, with links followed: one per folder
+    /// is enough to tell the disk. Mounts nothing, but may wait for a connection.
+    fn places(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        match self {
+            Work::Transfer { src, dst, dst_dir, items, .. } => {
+                paths.extend(items.iter().map(|it| Place::item(src, &it.path)));
+                paths.push(Place::folder(dst, dst_dir));
+            }
+            Work::Delete { conn, items } | Work::Trash { conn, items, .. } => paths.extend(items.iter().map(|it| Place::item(conn, &it.path))),
+            Work::Ops(ops) => ops.iter().for_each(|op| op.places(&mut paths)),
+            Work::Sync { src, dst, plan } => {
+                // every step is inside the two folders being synced
+                paths.extend(plan.iter().find(|step| !step.src.is_empty()).map(|step| Place::item(src, &step.src)));
+                paths.extend(plan.iter().find(|step| !step.dst.is_empty()).map(|step| Place::item(dst, &step.dst)));
+            }
+            Work::Rsync { src, dst, src_dir, dst_dir, .. } => paths.extend([Place::folder(src, src_dir), Place::folder(dst, dst_dir)]),
+        }
+        // a volume can itself be the item, among others in the same folder (/Volumes)
+        let volumes: HashSet<String> = crate::volumes::list().into_iter().map(|v| v.path).collect();
+        let mut seen = HashSet::new();
+        let mut places = Vec::new();
+        for Place { conn, path, folder } in paths {
+            let parent = vfs::parent(path).unwrap_or_default();
+            if !folder && !volumes.contains(path) && !seen.insert((Arc::as_ptr(conn) as *const () as usize, parent)) {
+                continue;
+            }
+            let Some(local) = lock(conn).known_local_path(path) else { continue };
+            // an item that is a link is worked with itself, not what it points to
+            let real = match (folder, local.parent(), local.file_name()) {
+                (false, Some(parent), Some(name)) => real_path(parent).join(name),
+                _ => real_path(&local),
+            };
+            places.push(real);
+            places.push(local);
+        }
+        places
+    }
+}
+
+/// A path some work is done at, and the connection it is on.
+struct Place<'a> {
+    conn: &'a Conn,
+    path: &'a str,
+    /// Work is done inside this folder, also when it is a link to another disk.
+    folder: bool,
+}
+
+impl<'a> Place<'a> {
+    fn item(conn: &'a Conn, path: &'a str) -> Self {
+        Place { conn, path, folder: false }
+    }
+    fn folder(conn: &'a Conn, path: &'a str) -> Self {
+        Place { conn, path, folder: true }
+    }
+}
+
+/// `path` with links followed, as far as it exists.
+fn real_path(path: &std::path::Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|known| Some(known.canonicalize().ok()?.join(path.strip_prefix(known).ok()?)))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 pub fn spawn(id: u64, work: Work, retry: Retry, cancel: Arc<AtomicBool>, tx: Sender<Msg>, ctx: egui::Context) {
     std::thread::spawn(move || {
+        let (working, work) = match Working::new(&work) {
+            Ok(working) => (working, work),
+            Err(e) => {
+                let _ = tx.send(Msg::JobDone { id, result: Err(e), output: Output::default() });
+                ctx.request_repaint();
+                return;
+            }
+        };
         let mut run = Run { id, tx: &tx, ctx: &ctx, retry, cancel: &cancel, done_before: 0, last: Instant::now() };
         let mut out = Output::default();
         let result = match work {
@@ -232,6 +393,7 @@ pub fn spawn(id: u64, work: Work, retry: Retry, cancel: Arc<AtomicBool>, tx: Sen
                 rsync_sync(&mut run, &src, &dst, &src_dir, &dst_dir, &opts, &remote, &local, upload, plan)
             }
         };
+        drop(working);
         let _ = tx.send(Msg::JobDone { id, result, output: out });
         ctx.request_repaint();
     });
@@ -1645,6 +1807,44 @@ mod tests {
         r.unwrap();
         assert_eq!(out.ask, vec!["a.txt".to_string()]);
         assert_eq!(std::fs::read_to_string(d.join("src/a.txt")).unwrap(), "new a");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn running_work_keeps_its_disk_from_being_ejected() {
+        use crate::volumes::Volume;
+        let d = setup("eject");
+        std::fs::create_dir_all(d.join("disk/in")).unwrap();
+        let disk = d.join("disk").canonicalize().unwrap();
+        let usb = [Volume::fake("USB", disk.to_str().unwrap(), None)];
+        let into = disk.join("in").to_string_lossy().to_string();
+        let item = Item { path: "/tmp/a".into(), name: "a".into(), is_dir: false, size: None, modified: None, to_name: None };
+        let work = Work::Transfer { kind: Kind::Copy, src: conn(), dst: conn(), dst_dir: into.clone(), items: vec![item], policy: Policy::Ask };
+        let working = Working::new(&work).unwrap();
+        assert!(claim(&usb).unwrap_err().contains("USB"));
+        drop(claim(&[Volume::fake("B", d.join("dis").to_str().unwrap(), None)]).unwrap());
+        drop(working);
+        // ---- deleting (undo of a copy), also through a link to the disk
+        std::os::unix::fs::symlink(&disk, d.join("link")).unwrap();
+        for path in [into, d.join("link/in").to_string_lossy().to_string()] {
+            let undo = Work::Ops(vec![Op::RemoveTree { conn: conn(), path, is_dir: true }]);
+            let working = Working::new(&undo).unwrap();
+            assert!(claim(&usb).is_err());
+            drop(working);
+        }
+        // ---- copying again (redo) into a link to the disk, or a folder in it yet to be made
+        for dst_dir in [d.join("link"), d.join("link/new/deeper")] {
+            let redo = Work::Ops(vec![Op::Transfer { kind: Kind::Copy, src: conn(), items: Vec::new(), dst: conn(), dst_dir: dst_dir.to_string_lossy().to_string(), policy: Policy::Ask }]);
+            let working = Working::new(&redo).unwrap();
+            assert!(claim(&usb).is_err(), "{dst_dir:?}");
+            drop(working);
+        }
+        // ---- nothing starts on a disk being ejected, and it is ejected once
+        let claimed = claim(&usb).unwrap();
+        assert!(Working::new(&work).is_err_and(|e| e.contains("being ejected")));
+        assert!(claim(&usb).unwrap_err().contains("already"));
+        drop(claimed);
+        assert!(Working::new(&work).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -90,6 +90,10 @@ pub trait Vfs: Send {
     fn local_path(&mut self, _path: &str) -> Option<PathBuf> {
         None
     }
+    /// `local_path` as far as it is known without mounting anything.
+    fn known_local_path(&self, _path: &str) -> Option<PathBuf> {
+        None
+    }
     fn is_remote(&self) -> bool {
         true
     }
@@ -386,6 +390,9 @@ impl Vfs for LocalVfs {
         copy_local(from, Path::new(path), progress)
     }
     fn local_path(&mut self, path: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(path))
+    }
+    fn known_local_path(&self, path: &str) -> Option<PathBuf> {
         Some(PathBuf::from(path))
     }
     fn is_remote(&self) -> bool {

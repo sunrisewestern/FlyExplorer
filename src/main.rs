@@ -10,6 +10,7 @@ mod ftp;
 mod jobs;
 mod mac;
 mod menu;
+mod network;
 mod quicklook;
 mod rename;
 mod rsync;
@@ -25,6 +26,7 @@ mod thumbs;
 mod ui;
 mod update;
 mod vfs;
+mod volumes;
 mod webdav;
 
 use std::path::PathBuf;

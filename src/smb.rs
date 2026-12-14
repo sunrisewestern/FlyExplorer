@@ -10,6 +10,8 @@ use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::url::{CFURLCreateWithString, CFURLRef, CFURL};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 
 #[link(name = "NetFS", kind = "framework")]
 unsafe extern "C" {
@@ -30,9 +32,30 @@ pub struct SmbVfs {
     user: String,
     pass: String,
     start: String,
-    mounts: HashMap<String, PathBuf>,
+    /// Where each share (in lower case, as servers ignore it) is mounted, and since when this
+    /// connection knows.
+    mounts: HashMap<String, (PathBuf, Instant)>,
     /// Shares this app mounted itself (unmounted on disconnect).
-    mounted_here: Vec<PathBuf>,
+    mounted_here: Vec<(PathBuf, Instant)>,
+}
+
+/// When shares were ejected from the sidebar, by where they were mounted. A connection open
+/// since before that neither mounts such a share again by itself (a refresh would undo the
+/// eject) nor unmounts what is there later.
+static EJECTED: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+
+/// Notes when a share is ejected (None: never). Gives what was noted before, to put back when
+/// it can't be ejected after all.
+pub fn mark_ejected(mount: &Path, at: Option<Instant>) -> Option<Instant> {
+    let mut list = EJECTED.lock().unwrap_or_else(|p| p.into_inner());
+    let before = list.iter().find(|(path, _)| path == mount).map(|(_, at)| *at);
+    list.retain(|(path, _)| path != mount);
+    list.extend(at.map(|at| (mount.to_path_buf(), at)));
+    before
+}
+
+fn ejected_since(mount: &Path, known: Instant) -> bool {
+    EJECTED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(path, at)| path == mount && *at >= known)
 }
 
 fn url_escape(s: &str) -> String {
@@ -158,13 +181,16 @@ impl SmbVfs {
     }
 
     fn mount(&mut self, share: &str) -> Res<PathBuf> {
-        if let Some(p) = self.mounts.get(share) {
+        if let Some((p, known)) = self.mounts.get(&share.to_lowercase()) {
+            if ejected_since(p, *known) {
+                return Err(format!("“{share}” was ejected. Disconnect from the server and connect again to open it."));
+            }
             if p.exists() {
                 return Ok(p.clone());
             }
         }
         if let Some(p) = self.existing_mount(share) {
-            self.mounts.insert(share.to_string(), p.clone());
+            self.mounts.insert(share.to_lowercase(), (p.clone(), Instant::now()));
             return Ok(p);
         }
         let url_s = format!("smb://{}/{}", self.host_with_port(), url_escape(share));
@@ -212,11 +238,11 @@ impl SmbVfs {
                 let arr: CFArray<CFString> = CFArray::wrap_under_create_rule(points);
                 let first = arr.get(0).map(|s| s.to_string()).ok_or("No mount point")?;
                 let p = PathBuf::from(first);
-                self.mounted_here.push(p.clone());
+                self.mounted_here.push((p.clone(), Instant::now()));
                 p
             }
         };
-        self.mounts.insert(share.to_string(), path.clone());
+        self.mounts.insert(share.to_lowercase(), (path.clone(), Instant::now()));
         Ok(path)
     }
 
@@ -298,12 +324,20 @@ impl Vfs for SmbVfs {
         Self::split(path)?;
         self.local(path).ok()
     }
+    fn known_local_path(&self, path: &str) -> Option<PathBuf> {
+        let (share, rest) = Self::split(path)?;
+        let mount = self.mounts.get(&share.to_lowercase()).map(|(p, _)| p.clone()).or_else(|| self.existing_mount(&share))?;
+        Some(if rest.is_empty() { mount } else { mount.join(rest) })
+    }
     fn ignores_case(&mut self, dir: &str) -> bool {
         // the mounted share says; SMB servers usually ignore case
         self.local_path(dir).is_none_or(|p| crate::vfs::local_ignores_case(&p))
     }
     fn disconnect(&mut self) {
-        for p in self.mounted_here.drain(..) {
+        for (p, known) in self.mounted_here.drain(..) {
+            if ejected_since(&p, known) {
+                continue;
+            }
             let _ = std::process::Command::new("/usr/sbin/diskutil").arg("unmount").arg(&p).output();
         }
     }
@@ -311,6 +345,39 @@ impl Vfs for SmbVfs {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ejected_share_is_not_mounted_again() {
+        let dir = std::env::temp_dir();
+        let mut v = SmbVfs {
+            host: "nas.invalid".into(),
+            port: 139,
+            user: String::new(),
+            pass: String::new(),
+            start: "/".into(),
+            mounts: HashMap::from([("media".to_string(), (dir.clone(), Instant::now()))]),
+            mounted_here: Vec::new(),
+        };
+        assert_eq!(v.mount("media").unwrap(), dir);
+        let first = Instant::now();
+        assert_eq!(mark_ejected(&dir, Some(first)), None);
+        assert!(v.mount("Media").unwrap_err().contains("ejected"));
+        assert_eq!(v.known_local_path("/media/a"), Some(dir.join("a")), "a job there must still be seen");
+        // a later eject that fails leaves the earlier one noted
+        let before = mark_ejected(&dir, Some(Instant::now()));
+        assert_eq!(before, Some(first));
+        mark_ejected(&dir, before);
+        assert!(v.mount("media").is_err());
+        mark_ejected(&dir, None);
+        assert!(v.mount("media").is_ok());
+        // mounted again by a later connection
+        mark_ejected(&dir, Some(Instant::now()));
+        v.mounts.insert("media".into(), (dir.clone(), Instant::now() + std::time::Duration::from_secs(1)));
+        assert!(v.mount("media").is_ok());
+        mark_ejected(&dir, None);
+    }
+
     #[test]
     fn reads_share_list() {
         let out = "Share                                           Type    Comments\n-------------------------------\nIPC$                                            Pipe    IPC Service\nPublic Files                                    Disk    \nhome                                            Disk    Home Directories\nADMIN$                                          Disk    \n3 shares listed\n";
