@@ -31,6 +31,9 @@ pub enum Msg {
         fav: Favorite,
         goto: Option<String>,
     },
+    /// Where items dropped on the sidebar go: the connection and the folder. The connection
+    /// looks after itself (see `App::drop_on_sidebar_item`), so this can go unread.
+    DropReady { id: u64, result: Res<(Conn, String)> },
     JobTotal { id: u64, total: u64, files: usize },
     JobProgress { id: u64, done: u64, current: String },
     JobDone { id: u64, result: Res<()>, output: Output },
@@ -181,6 +184,17 @@ impl Op {
                 out.push(Place::folder(dst, dst_dir));
             }
         }
+    }
+
+    /// Whether a connection it works on was disconnected.
+    pub fn on_closed(&self) -> bool {
+        use crate::connections::was_closed;
+        if let Op::Transfer { src, dst, .. } = self {
+            return was_closed(src) || was_closed(dst);
+        }
+        let mut places = Vec::new();
+        self.places(&mut places);
+        places.first().is_some_and(|p| was_closed(p.conn))
     }
 
     /// Whether this step works on `conn`.

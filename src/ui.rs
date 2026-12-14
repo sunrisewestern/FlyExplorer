@@ -1049,6 +1049,8 @@ impl App {
         // rows of the automatic lists (Workspaces, Locations): not places for items, but part
         // of their group's height when groups are dragged around
         let mut list_rows: Vec<(Rect, usize)> = Vec::new();
+        // rows that dragged files can be dropped into
+        let mut places: Vec<(Rect, SItem)> = Vec::new();
         enum Do {
             Open(usize, usize, Option<usize>),
             OpenDevice(String, Option<usize>),
@@ -1177,6 +1179,9 @@ impl App {
                         let resp = side_row_with(ui, current, &v.name, look, |p, c| icon(p, c, if v.network { Ic::NetDisk } else { Ic::Disk }, pal.side_icon));
                         list_rows.push((resp.rect, gi));
                         let busy = app.ejecting.contains_key(path);
+                        if !busy {
+                            places.push((resp.rect, SItem::Folder { name: String::new(), path: path.clone() }));
+                        }
                         let mut eject_clicked = false;
                         if v.ejectable() {
                             let b = Rect::from_center_size(Pos2::new(resp.rect.right() - 24.0, resp.rect.center().y), Vec2::splat(20.0));
@@ -1315,6 +1320,7 @@ impl App {
                         }
                     });
                     rows.push((resp.rect, gi, Some(ii)));
+                    places.push((resp.rect, it.clone()));
                     let mut disconnect_clicked = false;
                     if let (true, SItem::Server { fav }) = (connected, it) {
                         let x = resp.rect.right() - if hint.is_empty() { 24.0 } else { 62.0 };
@@ -1330,9 +1336,6 @@ impl App {
                             disconnect_clicked = true;
                             todo.push(Do::DisconnectServer(*fav));
                         }
-                    }
-                    if let Some(DropTarget::Sidebar { group, index }) = &hover {
-                        let _ = (group, index);
                     }
                     let tipt = match it {
                         SItem::Folder { path, .. } => display_path(path),
@@ -1511,9 +1514,27 @@ impl App {
                 }
             }
         }
-        if self.drag.is_some() {
+        if let Some(d) = &self.drag {
             if let Some(pos) = pointer.filter(|p| list_rect.contains(*p)) {
-                if let Some((g, i, y)) = slot_for_item(pos, &self.sidebar) {
+                // into the row under the pointer; near its top or bottom edge folders are
+                // added to the sidebar there instead
+                let only_folders = d.items.iter().all(|i| i.is_dir);
+                let place = places.iter().find(|(r, _)| {
+                    let edge = if only_folders && slot_for_item(pos, &self.sidebar).is_some() { r.height() * 0.25 } else { 0.0 };
+                    pos.y >= r.top() + edge && pos.y < r.bottom() - edge
+                });
+                let itself = |it: &SItem| matches!(it, SItem::Folder { path, .. } if d.local && d.items.iter().any(|i| i.path == *path));
+                let slot = slot_for_item(pos, &self.sidebar).filter(|_| d.items.iter().any(|i| i.is_dir));
+                if place.is_some_and(|(_, it)| itself(it)) {
+                    // a folder doesn't go into itself
+                } else if let Some((r, it)) = place {
+                    let target = DropTarget::SidebarItem(it.clone());
+                    if hover.as_ref() == Some(&target) {
+                        let pill = r.shrink2(Vec2::new(10.0, 1.0));
+                        ui.painter_at(list_rect).rect_stroke(pill, CornerRadius::same(7), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
+                    }
+                    self.drop_targets.push((list_rect, target));
+                } else if let Some((g, i, y)) = slot {
                     self.drop_targets.push((list_rect, DropTarget::Sidebar { group: g, index: i }));
                     if matches!(hover, Some(DropTarget::Sidebar { .. })) {
                         ui.painter().line_segment([Pos2::new(list_rect.left() + 14.0, y), Pos2::new(list_rect.right() - 10.0, y)], Stroke::new(2.0, pal.accent));
@@ -3582,9 +3603,7 @@ impl App {
             });
         }
         if let Some(id) = stop {
-            if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
-                j.cancel.store(true, Ordering::Relaxed);
-            }
+            self.stop_job(id);
         }
         // Finder's status line: "31 items, 313.86 GB available"
         let p = &self.panes[self.active];
@@ -4118,6 +4137,7 @@ impl eframe::App for crate::app::AppHost {
                     self.save_all_sessions();
                     ctx.request_repaint();
                 } else {
+                    self.root.call_off_drops();
                     self.save_all_sessions();
                     self.root_visible = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -4753,6 +4773,183 @@ mod tests {
         ctx.data_mut(|d| d.remove::<Rect>(egui::Id::unique("test-disconnect").with(7u64)));
         frame(&ctx, &mut app, vec![]);
         assert!(button(&ctx).is_none());
+    }
+
+    #[test]
+    fn files_dropped_on_sidebar_rows_go_into_them() {
+        use crate::connections::{self, tests::fake_for};
+        let ctx = egui::Context::default();
+        let root = std::env::temp_dir().join(format!("flyexplorer-side-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["from/dir", "local", "start", "deep"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"] {
+            std::fs::write(root.join("from").join(f), f).unwrap();
+        }
+        let s = |p: &str| root.join(p).to_string_lossy().to_string();
+        let mut server = crate::favorites::Favorite::new();
+        server.id = 70;
+        server.host = "127.0.0.1".into();
+        server.port = 1;
+        server.username = "side-drop".into();
+        server.path = s("start");
+        let (server, conn, _) = fake_for(server, false);
+        connections::set_aside(&conn.upgrade().unwrap());
+        let mut nobody = server.clone();
+        nobody.id = 71;
+        nobody.username = "side-drop-nobody".into();
+
+        let mut app = App::with_ctx_window(ctx.clone(), Some(root.join("never.png")), false);
+        app.favorites = vec![server.clone(), nobody];
+        app.settings.sidebar_hidden = false;
+        app.settings.policy = crate::settings::Policy::Ask;
+        let items = vec![
+            SItem::Folder { name: String::new(), path: s("local") },
+            SItem::Server { fav: 70 },
+            SItem::Remote { fav: 70, name: String::new(), path: s("deep") },
+            SItem::Server { fav: 71 },
+        ];
+        app.sidebar.groups = vec![crate::sidebar::Group { id: 1, name: "Mine".into(), kind: GroupKind::Custom, items, collapsed: false }];
+        app.active = 0;
+        app.navigate(0, s("from"), false, None);
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].path == s("from") && a.panes[0].entries.len() == 7), "folder not listed");
+
+        // drags an item of the pane to `at` (0 top, 1 bottom) of a sidebar row
+        let drop_on = |app: &mut App, name: &str, row: usize, at: f32, mods: Modifiers| {
+            frame(&ctx, app, vec![]);
+            let rows: Vec<(Rect, usize, Option<usize>)> = ctx.data(|d| d.get_temp(egui::Id::unique("test-sidebar-rows"))).expect("sidebar drawn");
+            let r = rows.iter().find(|(_, _, i)| *i == Some(row)).unwrap().0;
+            let (from, to) = (Pos2::new(700.0, 600.0), Pos2::new(r.center().x, r.top() + r.height() * at));
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: mods };
+            frame(&ctx, app, vec![egui::Event::PointerMoved(from)]);
+            frame(&ctx, app, vec![button(from, true)]);
+            // (the press was on empty space: no rubber band)
+            app.panes[0].select_only(name);
+            app.start_drag(0, name);
+            app.marquee = None;
+            assert!(app.drag.as_ref().is_some_and(|d| d.items.len() == 1));
+            frame(&ctx, app, vec![egui::Event::PointerMoved(to)]);
+            frame(&ctx, app, vec![egui::Event::ModifiersChanged(mods), button(to, false)]);
+            frame(&ctx, app, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+            assert!(app.drag.is_none());
+        };
+        let there = |p: &str| root.join(p).exists();
+
+        // ---- a folder on this Mac: moved on the same disk, copied with Option
+        drop_on(&mut app, "a.txt", 0, 0.5, Modifiers::NONE);
+        assert!(wait(&ctx, &mut app, |_| there("local/a.txt") && !there("from/a.txt")), "a.txt not moved");
+        drop_on(&mut app, "b.txt", 0, 0.5, Modifiers::ALT);
+        assert!(wait(&ctx, &mut app, |_| there("local/b.txt")), "b.txt not copied");
+        assert!(there("from/b.txt"));
+        // only folders are added to the sidebar, so a file's whole row is the folder
+        drop_on(&mut app, "c.txt", 0, 0.05, Modifiers::NONE);
+        assert!(wait(&ctx, &mut app, |_| there("local/c.txt")), "c.txt not moved");
+
+        // ---- a folder goes into the row, or between two rows as a favorite
+        drop_on(&mut app, "dir", 0, 0.05, Modifiers::NONE);
+        assert_eq!(app.sidebar.groups[0].items[0], SItem::Folder { name: String::new(), path: s("from/dir") });
+        assert!(there("from/dir"));
+        // nor does it go into its own row
+        drop_on(&mut app, "dir", 0, 0.5, Modifiers::NONE);
+        assert!(there("from/dir") && app.dialog.is_none());
+        assert_eq!(app.sidebar.groups[0].items.len(), 5);
+        app.sidebar.groups[0].items.remove(0);
+        drop_on(&mut app, "dir", 0, 0.5, Modifiers::NONE);
+        assert!(wait(&ctx, &mut app, |_| there("local/dir") && !there("from/dir")), "dir not moved");
+        assert_eq!(app.sidebar.groups[0].items.len(), 4);
+
+        // ---- servers no tab shows: connected without one, and left connected
+        let tabs = app.panes.all().count();
+        drop_on(&mut app, "d.txt", 1, 0.5, Modifiers::NONE);
+        assert!(wait(&ctx, &mut app, |_| there("start/d.txt")), "d.txt not uploaded: {}", app.jobs.len());
+        assert!(there("from/d.txt"), "another place: copied, not moved");
+        assert!(wait(&ctx, &mut app, |a| a.jobs.iter().all(|j| j.finished.is_some())));
+        drop_on(&mut app, "e.txt", 2, 0.5, Modifiers::NONE);
+        assert!(wait(&ctx, &mut app, |_| there("deep/e.txt")), "e.txt not uploaded");
+        assert!(wait(&ctx, &mut app, |a| a.jobs.iter().all(|j| j.finished.is_some())));
+        assert_eq!(app.panes.all().count(), tabs);
+        assert!(connections::is_idle(&server) && app.dialog.is_none());
+
+        // ---- once it is disconnected, undoing the copy doesn't connect it again
+        assert!(app.undo.len() >= 2);
+        let before = app.undo.len();
+        connections::close_all(Some(&server));
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.undo.len(), before - 2);
+
+        // ---- a server that doesn't answer: nothing happens but a message
+        drop_on(&mut app, "f.txt", 3, 0.5, Modifiers::COMMAND);
+        let told = |a: &App| matches!(&a.dialog, Some(Dialog::Message(m)) if m.contains("nothing was copied or moved"));
+        assert!(wait(&ctx, &mut app, told), "no message");
+        assert!(there("from/f.txt") && app.jobs.iter().all(|j| j.finished.is_some()));
+        app.dialog = None;
+
+        // ---- stopped, or disconnected, before the server answers: the files stay
+        let mut later = server.clone();
+        later.id = 72;
+        later.username = "side-drop-later".into();
+        let (later, conn, _) = fake_for(later, false);
+        connections::set_aside(&conn.upgrade().unwrap());
+        app.favorites.push(later.clone());
+        let pending = |app: &mut App| {
+            app.panes[0].select_only("f.txt");
+            app.start_drag(0, "f.txt");
+            app.finish_drag(Some(DropTarget::SidebarItem(SItem::Server { fav: 72 })), Modifiers::NONE);
+            app.jobs.iter().find(|j| j.finished.is_none()).expect("a line in the bottom bar").id
+        };
+        let job = pending(&mut app);
+        app.stop_job(job);
+        assert!(app.jobs.iter().all(|j| j.id != job));
+        assert!(!wait(&ctx, &mut app, |a| there("start/f.txt") || a.dialog.is_some()), "the drop went on");
+        assert!(connections::is_idle(&later), "not left connected");
+        let job = pending(&mut app);
+        app.leave_servers(Some(&later));
+        assert!(app.jobs.iter().all(|j| j.id != job));
+        assert!(wait(&ctx, &mut app, |_| !connections::is_open(&later)), "connected again");
+        assert!(there("from/f.txt") && !there("start/f.txt") && app.dialog.is_none());
+        let _ = pending(&mut app);
+        app.call_off_drops();
+        assert!(!wait(&ctx, &mut app, |a| a.dialog.is_some() || a.jobs.iter().any(|j| j.finished.is_none())), "the drop went on");
+
+        // ---- disconnected while asking about a name that exists: answering doesn't connect it
+        let mut asking = server.clone();
+        asking.id = 73;
+        asking.username = "side-drop-asking".into();
+        let (asking, conn, _) = fake_for(asking, false);
+        connections::set_aside(&conn.upgrade().unwrap());
+        app.favorites.push(asking.clone());
+        std::fs::write(root.join("start/f.txt"), "old").unwrap();
+        app.panes[0].select_only("f.txt");
+        app.start_drag(0, "f.txt");
+        app.finish_drag(Some(DropTarget::SidebarItem(SItem::Server { fav: 73 })), Modifiers::NONE);
+        assert!(wait(&ctx, &mut app, |a| matches!(a.dialog, Some(Dialog::Conflict { .. }))), "no question");
+        connections::close_all(Some(&asking));
+        let Some(Dialog::Conflict { kind, items, src, src_dir, dest, .. }) = app.dialog.take() else { unreachable!() };
+        app.start_transfer_to(kind, src, src_dir, items, dest, crate::settings::Policy::Replace);
+        assert!(matches!(&app.dialog, Some(Dialog::Message(m)) if m.contains("disconnected")));
+        assert_eq!(std::fs::read_to_string(root.join("start/f.txt")).unwrap(), "old");
+
+        // ---- a folder that is gone, and an SMB server's list of shares, take nothing
+        let mut shares = server.clone();
+        shares.id = 74;
+        shares.protocol = crate::favorites::Protocol::Smb;
+        shares.path = String::new();
+        app.favorites.push(shares);
+        let gone = SItem::Folder { name: String::new(), path: s("gone") };
+        for (item, why) in [(gone, "couldn't be opened"), (SItem::Server { fav: 74 }, "shows its shares")] {
+            app.dialog = None;
+            app.start_drag(0, "f.txt");
+            app.finish_drag(Some(DropTarget::SidebarItem(item)), Modifiers::NONE);
+            assert!(wait(&ctx, &mut app, |a| matches!(&a.dialog, Some(Dialog::Message(m)) if m.contains(why))), "not told it {why}");
+        }
+        assert!(there("from/f.txt") && !there("gone"));
+
+        // ---- another key may lead to another account's folder: not the same files
+        let mut key = server.clone();
+        key.key_path = "/other/key".into();
+        assert!(connections::same_files(&server, &server) && !connections::same_files(&server, &key));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

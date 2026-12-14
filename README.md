@@ -55,6 +55,7 @@
 - **Customizable Workspace**
   - Drag-and-drop **Customize Toolbar…** dialog with live capsule preview and group dividers.
   - Reorderable sidebar (*Locations*, *Favorites*, *Servers*, *Workspaces*) and saved dual-pane Workspaces.
+  - Drag files onto a sidebar folder, server or disk to move or copy them there; drop folders between rows to add them.
   - *Locations* lists disks and mounted network shares with an eject button, and **Network** finds nearby computers that share files.
   - Remappable keyboard shortcuts synced with the native macOS menu bar.
 

@@ -743,6 +743,22 @@ pub enum DropTarget {
     Pane(usize),
     /// Into the sidebar, as favorites: group, position.
     Sidebar { group: usize, index: usize },
+    /// Into the folder, disk or server a sidebar row stands for.
+    SidebarItem(crate::sidebar::Item),
+}
+
+/// Items dropped on a sidebar row, until the place it stands for answers.
+struct PendingDrop {
+    /// Its line in the bottom bar.
+    job: u64,
+    /// Names a connection being made for it (see `connections::cancel`).
+    uid: u64,
+    /// None for a folder on this Mac.
+    server: Option<Favorite>,
+    title: String,
+    mods: egui::Modifiers,
+    /// None once it was called off.
+    drag: Option<DragItems>,
 }
 
 /// A rubber-band selection being drawn in a pane, in the list's own coordinates.
@@ -952,6 +968,9 @@ pub struct App {
     pub drop_targets: Vec<(egui::Rect, DropTarget)>,
     /// The drop target under the pointer in the last frame.
     pub drop_hover: Option<DropTarget>,
+    pending_drops: Vec<PendingDrop>,
+    /// `connections::closings` when undo steps were last looked through.
+    closings_seen: u64,
     /// A tab being dragged: (pane, tab uid).
     pub tab_drag: Option<(usize, u64)>,
     /// Tabs drawn this frame: (pane, index, rect), and each pane's tab bar.
@@ -1152,6 +1171,8 @@ impl App {
             drag: None,
             drag_prep: None,
             drop_targets: Vec::new(),
+            pending_drops: Vec::new(),
+            closings_seen: 0,
             drop_hover: None,
             tab_drag: None,
             tab_slots: Vec::new(),
@@ -1558,6 +1579,27 @@ impl App {
         for uid in uids {
             self.disconnect_tab(uid);
         }
+        self.drop_no_more_on(server);
+    }
+
+    /// Drops still waiting for a server, or (None) for any, are called off, and don't leave
+    /// it connected.
+    fn drop_no_more_on(&mut self, server: Option<&Favorite>) {
+        for d in &mut self.pending_drops {
+            if d.server.as_ref().is_some_and(|s| server.is_none_or(|gone| connections::same_server(s, gone))) {
+                connections::cancel(d.uid);
+                d.drag = None;
+                self.jobs.retain(|j| j.id != d.job);
+            }
+        }
+    }
+
+    /// The window is closed: what was dropped on the sidebar and hasn't started yet won't.
+    pub fn call_off_drops(&mut self) {
+        for d in &mut self.pending_drops {
+            d.drag = None;
+            self.jobs.retain(|j| j.id != d.job);
+        }
     }
 
     /// Takes a tab off its server, which is disconnected unless another tab still shows it.
@@ -1566,6 +1608,7 @@ impl App {
         self.disconnect_tab(self.panes[side].uid);
         // what closed tabs left open on it goes too
         if let Some(server) = server {
+            self.drop_no_more_on(Some(&server));
             for conn in connections::close_idle(&server) {
                 self.forget(&conn);
             }
@@ -1902,6 +1945,17 @@ impl App {
         (id, cancel)
     }
 
+    /// The ✕ of a line in the bottom bar.
+    pub fn stop_job(&mut self, id: u64) {
+        if let Some(d) = self.pending_drops.iter_mut().find(|d| d.job == id) {
+            // nothing has started: the server may still answer, and then stays connected
+            d.drag = None;
+            self.jobs.retain(|j| j.id != id);
+        } else if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Shows a dialog now, or after the one that is open (and those already waiting) (work that ends in the background
     /// shouldn't throw away what the person is typing).
     pub fn show_dialog(&mut self, d: Dialog) {
@@ -1935,6 +1989,11 @@ impl App {
 
     pub fn start_transfer_to(&mut self, kind: Kind, src: Conn, src_dir: String, items: Vec<Item>, dest: Dest, policy: Policy) {
         if items.is_empty() {
+            return;
+        }
+        // disconnected while a question was on screen, or while a drop waited
+        if connections::was_closed(&src) || connections::was_closed(&dest.conn) {
+            self.show_dialog(Dialog::Message("The server was disconnected, so nothing was copied or moved.".into()));
             return;
         }
         let what = Self::what(&items);
@@ -1981,12 +2040,12 @@ impl App {
         // (ignoring case: the Mac's disks usually do)
         let mut seen = HashSet::new();
         if let Some(i) = items.iter().find(|i| !seen.insert(i.dst_name().to_lowercase())) {
-            self.dialog = Some(Dialog::Message(format!("More than one of the items is called “{}”, so they can't go into one folder together.", i.dst_name())));
+            self.show_dialog(Dialog::Message(format!("More than one of the items is called “{}”, so they can't go into one folder together.", i.dst_name())));
             return;
         }
         // a folder can't go inside itself (two connections to one server are checked by the job)
         if same_place && items.iter().any(|i| i.is_dir && vfs::is_within(&dest.dir, &i.path, src_local && dest.local)) {
-            self.dialog = Some(Dialog::Message("A folder can't be copied or moved into itself.".into()));
+            self.show_dialog(Dialog::Message("A folder can't be copied or moved into itself.".into()));
             return;
         }
         let policy = self.settings.policy;
@@ -2183,24 +2242,37 @@ impl App {
                 }
                 return;
             }
+            DropTarget::SidebarItem(item) => {
+                self.drop_on_sidebar_item(d, item, mods);
+                return;
+            }
         };
         if self.panes[side].blank {
             return;
         }
         let p = &self.panes[side];
-        let dest = Dest { conn: p.conn.clone(), dir: dir.clone(), title: p.title.clone(), local: !p.is_remote() };
+        let dest = Dest { conn: p.conn.clone(), dir, title: p.title.clone(), local: !p.is_remote() };
+        let shown = matches!(target, DropTarget::Pane(_));
+        let known = shown.then(|| p.entries.iter().map(|e| e.name.clone()).collect());
+        self.drop_items(d, dest, !shown, known, mods);
+    }
+
+    /// Copies or moves dragged items to `dest`: a folder they were dropped `onto`, or the one
+    /// a pane shows.
+    fn drop_items(&mut self, d: DragItems, dest: Dest, onto: bool, known: Option<Vec<String>>, mods: egui::Modifiers) {
+        let dir = &dest.dir;
         let same_place = Arc::ptr_eq(&d.conn, &dest.conn) || (d.local && dest.local);
         // dropped where they came from: nothing to do (with Option held, Finder makes copies)
         let local = d.local && dest.local;
-        if same_place && d.items.iter().all(|i| vfs::parent(&i.path).is_some_and(|up| vfs::same_dir(&up, &dir, local))) && !mods.alt {
+        if same_place && d.items.iter().all(|i| vfs::parent(&i.path).is_some_and(|up| vfs::same_dir(&up, dir, local))) && !mods.alt {
             return;
         }
         // dropped onto one of the dragged folders itself: cancel
-        if same_place && matches!(target, DropTarget::Folder { .. }) && d.items.iter().any(|i| i.path == dir) {
+        if same_place && onto && d.items.iter().any(|i| i.path == *dir) {
             return;
         }
         let same_disk = same_place
-            && (!d.local || crate::mac::device_of(std::path::Path::new(&d.dir)) == crate::mac::device_of(std::path::Path::new(&dir)));
+            && (!d.local || crate::mac::device_of(std::path::Path::new(&d.dir)) == crate::mac::device_of(std::path::Path::new(dir)));
         let kind = if same_disk {
             if mods.alt { Kind::Copy } else { Kind::Move }
         } else if mods.command {
@@ -2208,8 +2280,109 @@ impl App {
         } else {
             Kind::Copy
         };
-        let known = matches!(target, DropTarget::Pane(_)).then(|| p.entries.iter().map(|e| e.name.clone()).collect());
         self.transfer_items(kind, d.conn, d.dir, d.local, d.items, dest, known);
+    }
+
+    /// Drops items into the folder a sidebar row stands for (a server: the folder it opens
+    /// in). A server no tab here shows is connected first, without a tab. The place is asked
+    /// on another thread, as a server or a sleeping share can take long to answer.
+    fn drop_on_sidebar_item(&mut self, d: DragItems, item: &crate::sidebar::Item, mods: egui::Modifiers) {
+        use crate::sidebar::Item as S;
+        let (fav, path) = match item {
+            S::Folder { path, .. } => (None, Some(path.clone())),
+            S::Server { fav } => (Some(*fav), None),
+            S::Remote { fav, path, .. } => (Some(*fav), Some(path.clone())),
+        };
+        let server = fav.and_then(|id| self.favorites.iter().find(|f| f.id == id).cloned());
+        if fav.is_some() && server.is_none() {
+            return;
+        }
+        let title = server.as_ref().map(|s| s.display_name()).unwrap_or_else(|| "This Mac".into());
+        let opens_shares = |s: &Favorite| s.protocol == Protocol::Smb && path.as_ref().unwrap_or(&s.path).trim().trim_matches('/').is_empty();
+        if server.as_ref().is_some_and(opens_shares) {
+            self.show_dialog(Dialog::Message(format!("“{title}” shows its shares, and files can't go beside them. Drop them on a folder in one of the shares.")));
+            return;
+        }
+        // a tab's connection, best the one the items come from (there a move is a rename)
+        let conn = match &server {
+            None => Some(local_conn()),
+            Some(server) => {
+                let same = if path.is_some() { connections::same_files } else { connections::same_start };
+                let reaches = |p: &&Pane| p.on_server && p.server.as_ref().is_some_and(|s| same(s, server));
+                self.panes.all().filter(reaches).max_by_key(|p| Arc::ptr_eq(&p.conn, &d.conn)).map(|p| p.conn.clone())
+            }
+        };
+        let place = match (&server, &path) {
+            (None, Some(path)) => display_dir(path),
+            _ => title.clone(),
+        };
+        // usually over at once: shown only when it takes a while
+        let (job, _) = self.add_job(format!("Dropping {} on {place}", Self::what(&d.items)), conn.is_some(), None, None);
+        if let Some(j) = self.jobs.last_mut() {
+            j.current = if conn.is_some() { "Waiting for an answer…".into() } else { format!("Connecting to {title}…") };
+        }
+        let uid = next_uid();
+        self.pending_drops.push(PendingDrop { job, uid, server: server.clone(), title, mods, drag: Some(d) });
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let found = match (conn, server) {
+                (Some(conn), None) => {
+                    // a share that sleeps wakes up here, not when the drop looks at it
+                    let looked = path.as_ref().map(std::fs::metadata).transpose();
+                    looked.map(|_| (conn, String::new())).map_err(|e| e.to_string())
+                }
+                (Some(conn), Some(server)) if path.is_none() => {
+                    let start = {
+                        let mut vfs = lock(&conn);
+                        // asking would connect it again
+                        if connections::was_closed(&conn) { Err("The server was disconnected.".into()) } else { start_folder(&mut **vfs, &server) }
+                    };
+                    start.map(|start| (conn, start))
+                }
+                (Some(conn), _) => Ok((conn, String::new())),
+                (None, Some(mut server)) => {
+                    server.password = favorites::load_password(&server);
+                    let made = connections::open(&mut server);
+                    if let Ok((conn, _)) = &made {
+                        // no tab shows it: it stays connected until it is disconnected
+                        connections::set_aside_unless_cancelled(conn, uid);
+                    }
+                    made
+                }
+                (None, None) => return,
+            };
+            let result = found.map(|(conn, start)| (conn, path.unwrap_or(start)));
+            let _ = tx.send(Msg::DropReady { id: job, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// The place something was dropped on answered.
+    fn on_drop_ready(&mut self, id: u64, result: Res<(Conn, String)>) {
+        let Some(i) = self.pending_drops.iter().position(|d| d.job == id) else { return };
+        let PendingDrop { uid, server, title, mods, drag, .. } = self.pending_drops.remove(i);
+        // nothing is being connected for it any more
+        connections::cancelled(uid);
+        self.jobs.retain(|j| j.id != id);
+        // called off meanwhile
+        let Some(drag) = drag else { return };
+        match result {
+            Ok((conn, dir)) => {
+                let dest = Dest { conn, dir, title, local: server.is_none() };
+                self.drop_items(drag, dest, true, None, mods);
+            }
+            Err(e) if server.is_none() => self.show_dialog(Dialog::Message(format!("The folder couldn't be opened, so nothing was copied or moved.\n\n{e}"))),
+            Err(e) => self.show_dialog(Dialog::Message(format!("Couldn't connect to {title}, so nothing was copied or moved.\n\n{e}"))),
+        }
+    }
+
+    /// Forgets undo steps on connections that were disconnected, perhaps by another window
+    /// (one may be made for a drop and shown in no tab): undoing would connect them again.
+    fn forget_closed(&mut self) {
+        self.closings_seen = connections::closings();
+        let keep = |e: &UndoEntry| !e.undo.iter().chain(e.redo.iter()).any(|op| op.on_closed());
+        self.undo.retain(keep);
+        self.redo.retain(keep);
     }
 
     // -------------------------------------------------------------- sidebar
@@ -2391,6 +2564,7 @@ impl App {
     }
 
     pub fn undo_last(&mut self) {
+        self.forget_closed();
         if let Some(e) = self.undo.pop() {
             let ops = e.undo.clone();
             self.run(format!("Undo {}", e.label), Work::Ops(ops), true, Some(Record::Replay(e, true)), None);
@@ -2398,6 +2572,7 @@ impl App {
     }
 
     pub fn redo_last(&mut self) {
+        self.forget_closed();
         if let Some(e) = self.redo.pop() {
             let ops = e.redo.clone();
             self.run(format!("Redo {}", e.label), Work::Ops(ops), true, Some(Record::Replay(e, false)), None);
@@ -2494,6 +2669,7 @@ impl App {
                     }
                 }
                 Msg::Connected { uid, result, fav, goto } => self.on_connected(uid, result, fav, goto),
+                Msg::DropReady { id, result } => self.on_drop_ready(id, result),
                 Msg::JobTotal { id, total, files } => {
                     if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
                         j.total = total;
@@ -2581,6 +2757,9 @@ impl App {
                 Msg::Ejected { volume, result } => self.on_ejected(volume, result),
                 Msg::Resolved { side, name, protocol, result } => self.on_resolved(side, name, protocol, result),
             }
+        }
+        if self.closings_seen != connections::closings() {
+            self.forget_closed();
         }
         // finished activities disappear after a few seconds
         self.jobs.retain(|j| !(matches!(j.finished, Some(Ok(()))) && j.started.elapsed().as_secs() > 4));
@@ -2747,6 +2926,7 @@ impl App {
                     Some(true) => self.redo.push(entry),
                     Some(false) => self.undo.push(entry),
                 }
+                self.forget_closed();
             }
         }
         // show the result in both panes

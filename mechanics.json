@@ -65,6 +65,7 @@
     {"name": "cut / copy / paste", "group": "controls", "value": "Cmd+X / Cmd+C / Cmd+V, shares the macOS pasteboard for files on this Mac", "estimated": true},
     {"name": "reopen closed tab", "group": "controls", "value": "Shift+Cmd+T", "estimated": true},
     {"name": "sidebar", "group": "look", "value": "Favorites, Servers, own groups, Workspaces, Locations; foldable, reorderable", "estimated": true},
+    {"name": "sidebar drops", "group": "transfers", "value": "onto a folder, server or disk row: move or copy into it (servers connect in the background); folders within 25% of a row's height from its edge are added to the sidebar instead", "estimated": true},
     {"name": "eject", "group": "look", "value": "button on every volume in Locations but the startup disk; never forced; asks when other volumes are on the drive", "estimated": true},
     {"name": "network", "group": "connections", "value": "Network in Locations lists nearby computers (Bonjour: _smb, _sftp-ssh, _webdavs, _webdav, _ftp), looked for once unfolded", "estimated": true},
     {"name": "terminal app", "group": "files", "value": "Terminal (default), iTerm (new tab in the front window), Ghostty, Warp, WezTerm, kitty, Alacritty or any app", "estimated": true},

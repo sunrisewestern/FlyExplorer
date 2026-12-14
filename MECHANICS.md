@@ -46,7 +46,7 @@ Locations (disks, mounted shares and nearby computers, listed by themselves). On
 (remembered), and can be added, renamed, removed (Servers, Workspaces and Locations stay) and
 dragged into a new order; nothing can be put into Workspaces or Locations;
 items drag between and within groups. Folders on this Mac and folders on servers can be added
-(Add to Favorites ⌃⌘T, the path bar's menu, or dragging folders onto the sidebar). The sidebar
+(Add to Favorites ⌃⌘T, the path bar's menu, or dragging folders between the sidebar's rows). The sidebar
 can be resized and hidden (⌃⌘S). A shortcut belongs to one favorite at a time: giving it to
 another takes it away from the first.
 
@@ -123,9 +123,20 @@ sets itself wins.
 - Selecting: click, ⌘-click, ⇧-click, or drag from empty space (or a row's empty part) to draw
   a selection box; the list scrolls when the box reaches its edge.
 - Dragging items (from their icon or name) onto a folder or the other pane copies them, or
-  moves them on the same disk (⌥ copies, ⌘ moves), like Finder; onto the sidebar adds folders.
+  moves them on the same disk (⌥ copies, ⌘ moves), like Finder.
   Right-clicking a file offers Cut, Copy and Paste too; Copy also puts files from this Mac on
   the macOS pasteboard, and files copied in Finder can be pasted.
+- Dragging them onto a sidebar row (a folder on this Mac or on a server, a server, or a disk or
+  share in Locations) puts them in that folder by the same rules; a server row stands for the
+  folder it opens in (an SMB server that opens with its list of shares takes none). The row gets
+  an outline. When everything dragged is a folder, dropping near the top or bottom edge of a row
+  (a quarter of its height, **estimated**) adds the folders to the sidebar there instead, where a
+  line shows; so does dropping folders on a group's name or in an empty group. A server no tab of
+  the window shows is connected in the background, without a tab, and stays connected; the bottom
+  bar shows it and its ✕ calls the drop off, as do disconnecting that server and closing the
+  window. If it can't be reached nothing is copied or moved and a message says so. Once a server
+  is disconnected, in any window, copies to it can't be undone any more (undoing would connect it
+  again). Workspaces and computers under Network take no files.
 - Keyboard (rebuild choices, **estimated**; the full table is in `src/actions.rs`):
 
   | Area | Keys |

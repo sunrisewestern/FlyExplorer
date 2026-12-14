@@ -5,9 +5,12 @@
 
 use crate::favorites::{Favorite, Protocol};
 use crate::jobs::{lock, Conn};
-use crate::vfs::Res;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use crate::vfs::{Res, Vfs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
+
+pub type WeakConn = Weak<Mutex<Box<dyn Vfs>>>;
 
 struct Open {
     /// How it was reached, with the password it signed in with (in memory only).
@@ -20,6 +23,10 @@ struct Open {
 }
 
 static OPEN: Mutex<Vec<Open>> = Mutex::new(Vec::new());
+
+/// Disconnected ones something still holds (an undo step, a question on screen).
+static CLOSED: Mutex<Vec<WeakConn>> = Mutex::new(Vec::new());
+static CLOSINGS: AtomicU64 = AtomicU64::new(0);
 
 fn list() -> MutexGuard<'static, Vec<Open>> {
     OPEN.lock().unwrap_or_else(|p| p.into_inner())
@@ -36,15 +43,26 @@ pub fn same_server(a: &Favorite, b: &Favorite) -> bool {
     a.protocol == b.protocol && port(a) == port(b) && a.username == b.username && crate::volumes::same_host(&a.host, &b.host)
 }
 
+/// Whether the folder connections to these start in is part of what they are.
+fn keeps_start(fav: &Favorite) -> bool {
+    matches!(fav.protocol, Protocol::Smb | Protocol::Webdav | Protocol::Webdavs)
+}
+
+/// Whether a connection made for `open` reaches the files of `wanted` under the same paths
+/// (another key can lead to another account or folder).
+pub fn same_files(open: &Favorite, wanted: &Favorite) -> bool {
+    same_server(open, wanted) && open.encoding == wanted.encoding && open.key_path == wanted.key_path
+}
+
+/// Whether it also gives the folder `wanted` starts in (see `start_folder`).
+pub fn same_start(open: &Favorite, wanted: &Favorite) -> bool {
+    same_files(open, wanted) && (!keeps_start(wanted) || open.path == wanted.path)
+}
+
 /// Whether a connection made for `open` serves `wanted` as a new one would.
 fn serves(open: &Favorite, wanted: &Favorite) -> bool {
-    // these keep the folder they start in
-    let keeps_start = matches!(wanted.protocol, Protocol::Smb | Protocol::Webdav | Protocol::Webdavs);
-    same_server(open, wanted)
-        && open.encoding == wanted.encoding
+    same_start(open, wanted)
         && open.ftp_passive == wanted.ftp_passive
-        && open.key_path == wanted.key_path
-        && (!keeps_start || open.path == wanted.path)
         // another password must be tried; one that was typed for a server never saved is known
         // only here
         && (open.password == wanted.password || (wanted.password.is_empty() && wanted.id == 0 && open.id == 0))
@@ -105,8 +123,26 @@ pub fn set_aside(conn: &Conn) {
     }
 }
 
+/// `set_aside` for a connection made for no tab, unless it was cancelled meanwhile: then it
+/// is closed. In one step, so that disconnecting the server at this moment finds it.
+pub fn set_aside_unless_cancelled(conn: &Conn, uid: u64) {
+    let mut open = list();
+    if cancelled(uid) {
+        drop(open);
+        close(conn);
+    } else if let Some(o) = open.iter_mut().find(|o| Arc::ptr_eq(&o.conn, conn)) {
+        o.idle = true;
+    }
+}
+
 /// Disconnects, in the background (work on the connection finishes its current step first).
 pub fn close(conn: &Conn) {
+    {
+        let mut closed = CLOSED.lock().unwrap_or_else(|p| p.into_inner());
+        closed.retain(|c| c.strong_count() > 0);
+        closed.push(Arc::downgrade(conn));
+        CLOSINGS.fetch_add(1, Ordering::Relaxed);
+    }
     list().retain(|o| !Arc::ptr_eq(&o.conn, conn));
     let conn = conn.clone();
     std::thread::spawn(move || lock(&conn).disconnect());
@@ -173,6 +209,16 @@ pub fn is_open(server: &Favorite) -> bool {
     list().iter().any(|o| same_server(&o.server, server))
 }
 
+/// Whether this connection was disconnected. Using it would connect it again.
+pub fn was_closed(conn: &Conn) -> bool {
+    CLOSED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|c| std::ptr::addr_eq(c.as_ptr(), Arc::as_ptr(conn)))
+}
+
+/// How many connections were disconnected so far: tells when to ask `was_closed` again.
+pub fn closings() -> u64 {
+    CLOSINGS.load(Ordering::Relaxed)
+}
+
 pub fn any_open() -> bool {
     !list().is_empty()
 }
@@ -185,12 +231,9 @@ pub fn is_idle(server: &Favorite) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::vfs::{Entry, LocalVfs, Vfs};
+    use crate::vfs::{Entry, LocalVfs};
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Weak;
-
-    pub type WeakConn = Weak<Mutex<Box<dyn Vfs>>>;
+    use std::sync::atomic::AtomicUsize;
 
     /// This Mac posing as a server, counting how often it is disconnected.
     pub struct FakeServer {
@@ -220,14 +263,14 @@ pub mod tests {
         fn remove_dir(&mut self, _: &str) -> Res<()> {
             Err("no".into())
         }
-        fn rename(&mut self, _: &str, _: &str) -> Res<()> {
-            Err("no".into())
+        fn rename(&mut self, from: &str, to: &str) -> Res<()> {
+            std::fs::rename(from, to).map_err(|e| e.to_string())
         }
         fn download(&mut self, _: &str, _: &Path, _: &mut dyn FnMut(u64)) -> Res<()> {
             Err("no".into())
         }
-        fn upload(&mut self, _: &Path, _: &str, _: &mut dyn FnMut(u64)) -> Res<()> {
-            Err("no".into())
+        fn upload(&mut self, from: &Path, to: &str, _: &mut dyn FnMut(u64)) -> Res<()> {
+            std::fs::copy(from, to).map(|_| ()).map_err(|e| e.to_string())
         }
         fn disconnect(&mut self) {
             self.disconnected.fetch_add(1, Ordering::SeqCst);
@@ -245,6 +288,10 @@ pub mod tests {
         fav.port = 1;
         fav.username = user.into();
         fav.password = "secret".into();
+        fake_for(fav, dropped)
+    }
+
+    pub fn fake_for(fav: Favorite, dropped: bool) -> (Favorite, WeakConn, Arc<AtomicUsize>) {
         let disconnected = Arc::new(AtomicUsize::new(0));
         let conn: Conn = Arc::new(Mutex::new(Box::new(FakeServer { disconnected: disconnected.clone(), dropped })));
         let weak = Arc::downgrade(&conn);
