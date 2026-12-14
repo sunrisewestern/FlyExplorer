@@ -192,6 +192,13 @@ impl Vfs for FtpVfs {
     fn disconnect(&mut self) {
         let _ = self.ftp.quit();
     }
+    fn resume(&mut self) -> Res<()> {
+        // a connection lost while the Mac slept may never answer: don't wait for it
+        let _ = self.ftp.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
+        self.reconnect()?;
+        let _ = self.ftp.get_ref().set_read_timeout(None);
+        Ok(())
+    }
     fn reconnect(&mut self) -> Res<()> {
         if self.ftp.noop().is_ok() {
             return Ok(());

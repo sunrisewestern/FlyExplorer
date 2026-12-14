@@ -17,6 +17,7 @@ pub enum MenuCmd {
     /// A sidebar entry: group, position.
     Sidebar(usize, usize),
     Workspace(usize),
+    WorkspaceInNewWindow(usize),
     DeleteWorkspace(usize),
     /// New File from this template file.
     Template(std::path::PathBuf),
@@ -190,7 +191,7 @@ impl NativeMenu {
         let doc_fixed: Vec<MenuItem> = items.borrow()[n0..].iter().filter_map(|t| if let Entry::Plain(m) = &t.entry { Some(m.clone()) } else { None }).collect();
         let _ = file.append(&new_doc);
         add(&file, SaveAsTemplate);
-        for a in [Open, OpenInNewTab, QuickLook, GetInfo, Permissions] {
+        for a in [Open, OpenInNewTab, OpenInNewWindow, QuickLook, GetInfo, Permissions] {
             add(&file, a);
         }
         sep(&file);
@@ -202,7 +203,7 @@ impl NativeMenu {
             add(&file, a);
         }
         sep(&file);
-        for a in [Connect, Disconnect] {
+        for a in [Connect, Disconnect, DisconnectAll] {
             add(&file, a);
         }
 
@@ -319,6 +320,7 @@ impl NativeMenu {
                 ["a", name] => Action::from_name(name).map(MenuCmd::Act),
                 ["s", g, i] => g.parse().ok().zip(i.parse().ok()).map(|(g, i)| MenuCmd::Sidebar(g, i)),
                 ["w", i] => i.parse().ok().map(MenuCmd::Workspace),
+                ["wn", i] => i.parse().ok().map(MenuCmd::WorkspaceInNewWindow),
                 ["wd", i] => i.parse().ok().map(MenuCmd::DeleteWorkspace),
                 ["t", i] => i.parse::<usize>().ok().and_then(|i| self.doc_paths.get(i).cloned()).map(MenuCmd::Template),
                 ["sort", i] => i.parse::<usize>().ok().and_then(|k| SortKey::ALL.get(k).copied()).map(MenuCmd::Sort),
@@ -407,7 +409,11 @@ impl NativeMenu {
     pub fn sync_no_windows(&mut self, app: &App) {
         let mut cleared: Vec<String> = Vec::new();
         for t in &mut self.items {
-            let enabled = matches!(t.action, Action::NewWindow | Action::Settings | Action::Connect | Action::CheckForUpdates);
+            let enabled = match t.action {
+                Action::NewWindow | Action::Settings | Action::Connect | Action::CheckForUpdates => true,
+                Action::DisconnectAll => crate::connections::any_open(),
+                _ => false,
+            };
             // "Checking for Updates…" doesn't stay behind
             let label = app.menu_label(t.action);
             let chord = app.keymap.keys(t.action).iter().find(|c| accelerator(c).is_some()).copied();
@@ -530,6 +536,11 @@ impl NativeMenu {
                 let _ = self.workspaces.append(&MenuItem::with_id(format!("w:{i}"), amp(&w.name), true, None));
             }
             let _ = self.workspaces.append(&PredefinedMenuItem::separator());
+            let new_window = Submenu::new("Open in New Window", true);
+            for (i, w) in app.workspaces.iter().enumerate() {
+                let _ = new_window.append(&MenuItem::with_id(format!("wn:{i}"), amp(&w.name), true, None));
+            }
+            let _ = self.workspaces.append(&new_window);
             let del = Submenu::new("Delete Workspace", true);
             for (i, w) in app.workspaces.iter().enumerate() {
                 let _ = del.append(&MenuItem::with_id(format!("wd:{i}"), amp(&w.name), true, None));

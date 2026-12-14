@@ -2,6 +2,7 @@
 
 mod actions;
 mod app;
+mod connections;
 mod dialogs;
 mod dragout;
 mod favorites;

@@ -22,6 +22,7 @@ pub enum Action {
     OpenTemplatesFolder,
     Open,
     OpenInNewTab,
+    OpenInNewWindow,
     QuickLook,
     GetInfo,
     Permissions,
@@ -35,6 +36,7 @@ pub enum Action {
     EmptyTrash,
     Connect,
     Disconnect,
+    DisconnectAll,
     // edit
     Undo,
     Redo,
@@ -94,7 +96,7 @@ const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers { alt: false, ctrl: false, shift: true, mac_cmd: false, command: false };
 
 impl Action {
-    pub const ALL: [Action; 71] = [
+    pub const ALL: [Action; 73] = [
         Action::NewWindow,
         Action::CloseWindow,
         Action::NewTab,
@@ -110,6 +112,7 @@ impl Action {
         Action::OpenTemplatesFolder,
         Action::Open,
         Action::OpenInNewTab,
+        Action::OpenInNewWindow,
         Action::QuickLook,
         Action::GetInfo,
         Action::Permissions,
@@ -123,6 +126,7 @@ impl Action {
         Action::EmptyTrash,
         Action::Connect,
         Action::Disconnect,
+        Action::DisconnectAll,
         Action::Undo,
         Action::Redo,
         Action::Cut,
@@ -186,6 +190,7 @@ impl Action {
             OpenTemplatesFolder => "Open Templates Folder",
             Open => "Open",
             OpenInNewTab => "Open in New Tab",
+            OpenInNewWindow => "Open in New Window",
             QuickLook => "Quick Look",
             GetInfo => "Get Info",
             Permissions => "Permissions…",
@@ -199,6 +204,7 @@ impl Action {
             EmptyTrash => "Empty Trash…",
             Connect => "Connect to Server…",
             Disconnect => "Disconnect",
+            DisconnectAll => "Disconnect All Servers",
             Undo => "Undo",
             Redo => "Redo",
             Cut => "Cut",
@@ -308,7 +314,7 @@ impl Action {
             AddToFavorites => &[(CMD_CTRL, Key::T)],
             SaveWorkspace => &[(CMD_ALT, Key::W)],
             Settings => &[(CMD, Key::Comma)],
-            CloseWindow | PinTab | MakeSymlink | SaveAsTemplate | OpenTemplatesFolder | AutoSizes | KeepFoldersFirst | OpenInNewTab | SideBySide | TopBottom | CustomizeToolbar | CheckForUpdates => &[],
+            CloseWindow | PinTab | MakeSymlink | SaveAsTemplate | OpenTemplatesFolder | AutoSizes | KeepFoldersFirst | OpenInNewTab | OpenInNewWindow | DisconnectAll | SideBySide | TopBottom | CustomizeToolbar | CheckForUpdates => &[],
         }
     }
 

@@ -10,7 +10,7 @@ use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::url::{CFURLCreateWithString, CFURLRef, CFURL};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 #[link(name = "NetFS", kind = "framework")]
@@ -35,8 +35,35 @@ pub struct SmbVfs {
     /// Where each share (in lower case, as servers ignore it) is mounted, and since when this
     /// connection knows.
     mounts: HashMap<String, (PathBuf, Instant)>,
-    /// Shares this app mounted itself (unmounted on disconnect).
-    mounted_here: Vec<(PathBuf, Instant)>,
+    /// Shares of this server the app mounted itself, shared by every connection to it: the last
+    /// one to disconnect unmounts them.
+    mounted_here: Arc<Mutex<Mounts>>,
+}
+
+type Mounts = Vec<(PathBuf, Instant)>;
+
+/// `SmbVfs::mounted_here` of each server and account.
+static SERVERS: Mutex<Vec<(String, Weak<Mutex<Mounts>>)>> = Mutex::new(Vec::new());
+
+fn mounts_of(host: &str, port: u16, user: &str) -> Arc<Mutex<Mounts>> {
+    let port = if matches!(port, 0 | 139) { 445 } else { port };
+    let host = host.trim_end_matches('.').to_lowercase();
+    let server = crate::vfs::place_id(user, host.trim_end_matches(".local"), port);
+    let mut servers = SERVERS.lock().unwrap_or_else(|p| p.into_inner());
+    servers.retain(|(_, mounts)| mounts.strong_count() > 0);
+    if let Some(known) = servers.iter().find(|(s, _)| *s == server).and_then(|(_, mounts)| mounts.upgrade()) {
+        return known;
+    }
+    let mounts = Arc::new(Mutex::new(Vec::new()));
+    servers.push((server, Arc::downgrade(&mounts)));
+    mounts
+}
+
+/// Gives up a connection's share of `mounts`: what is to be unmounted, when it was the last.
+fn give_up(mounts: Arc<Mutex<Mounts>>) -> Mounts {
+    // one at a time, so that of two connections one is the last
+    let _servers = SERVERS.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::try_unwrap(mounts).map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())).unwrap_or_default()
 }
 
 /// When shares were ejected from the sidebar, by where they were mounted. A connection open
@@ -73,24 +100,36 @@ fn url_escape(s: &str) -> String {
 
 impl SmbVfs {
     pub fn connect(host: &str, port: u16, user: &str, pass: &str, path: &str) -> Res<Self> {
+        let host = host.trim().trim_start_matches("smb://").trim_end_matches('/').to_string();
         let mut v = SmbVfs {
-            host: host.trim().trim_start_matches("smb://").trim_end_matches('/').to_string(),
+            mounted_here: mounts_of(&host, port, user),
+            host,
             port,
             user: user.to_string(),
             pass: pass.to_string(),
             start: "/".into(),
             mounts: HashMap::new(),
-            mounted_here: Vec::new(),
         };
+        match v.open_start(path) {
+            Ok(()) => Ok(v),
+            Err(e) => {
+                // it may be the last one sharing `mounted_here` by now
+                v.disconnect();
+                Err(e)
+            }
+        }
+    }
+
+    fn open_start(&mut self, path: &str) -> Res<()> {
         let p = path.trim().trim_matches('/');
         if p.is_empty() {
-            v.list_shares()?; // proves the server answers
+            self.list_shares()?; // proves the server answers
         } else {
             let share = p.split('/').next().unwrap_or("").to_string();
-            v.mount(&share)?;
-            v.start = format!("/{p}");
+            self.mount(&share)?;
+            self.start = format!("/{p}");
         }
-        Ok(v)
+        Ok(())
     }
 
     fn host_with_port(&self) -> String {
@@ -238,7 +277,7 @@ impl SmbVfs {
                 let arr: CFArray<CFString> = CFArray::wrap_under_create_rule(points);
                 let first = arr.get(0).map(|s| s.to_string()).ok_or("No mount point")?;
                 let p = PathBuf::from(first);
-                self.mounted_here.push((p.clone(), Instant::now()));
+                self.mounted_here.lock().unwrap_or_else(|p| p.into_inner()).push((p.clone(), Instant::now()));
                 p
             }
         };
@@ -333,8 +372,14 @@ impl Vfs for SmbVfs {
         // the mounted share says; SMB servers usually ignore case
         self.local_path(dir).is_none_or(|p| crate::vfs::local_ignores_case(&p))
     }
+    fn resume(&mut self) -> Res<()> {
+        // opening the server anew opens ejected shares again, like a new connection
+        self.mounts.retain(|_, (p, known)| !ejected_since(p, *known));
+        Ok(())
+    }
     fn disconnect(&mut self) {
-        for (p, known) in self.mounted_here.drain(..) {
+        let mounts = std::mem::replace(&mut self.mounted_here, Arc::new(Mutex::new(Vec::new())));
+        for (p, known) in give_up(mounts) {
             if ejected_since(&p, known) {
                 continue;
             }
@@ -348,6 +393,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_last_connection_to_a_server_unmounts_its_shares() {
+        let (first, second) = (mounts_of("last.local", 139, "me"), mounts_of("LAST", 445, "me"));
+        first.lock().unwrap().push(("/Volumes/last".into(), Instant::now()));
+        assert!(give_up(first).is_empty(), "another connection still shows it");
+        assert_eq!(give_up(second).len(), 1);
+        assert!(mounts_of("last.local", 139, "me").lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn an_ejected_share_is_not_mounted_again() {
         let dir = std::env::temp_dir();
         let mut v = SmbVfs {
@@ -357,7 +411,7 @@ mod tests {
             pass: String::new(),
             start: "/".into(),
             mounts: HashMap::from([("media".to_string(), (dir.clone(), Instant::now()))]),
-            mounted_here: Vec::new(),
+            mounted_here: mounts_of("nas.invalid", 139, ""),
         };
         assert_eq!(v.mount("media").unwrap(), dir);
         let first = Instant::now();

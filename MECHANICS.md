@@ -58,8 +58,8 @@ whole drive; when other volumes are on that drive the app asks whether to eject 
 that one. It is never forced: macOS refuses while files are open, and the app refuses while one of
 its own copies, moves, deletions or syncs works with that volume. Tabs showing an ejected volume
 go to the home folder, in every window, and an SMB tab showing an ejected share goes to the
-server's list of shares. A connection open since before doesn't mount that share again: connect
-anew to open it. When part of a drive stays mounted, the app warns not to unplug it yet.
+server's list of shares. A connection open since before doesn't mount that share again: open
+the server anew to open it. When part of a drive stays mounted, the app warns not to unplug it yet.
 
 Network, the last row of Locations, unfolds to the computers nearby that share files, found with
 Bonjour (SMB, SFTP, WebDAV and FTP). Looking starts when it is first unfolded, since macOS may
@@ -90,15 +90,17 @@ sets itself wins.
   `NetFSMountURLSync` (import at `0x1007baa40`) and normalises Bonjour names
   `._smb._tcp.local` (`0x1006e26f0`). The rebuild does the same: the top level lists the
   server's shares (`smbutil view`), opening a share mounts it with NetFS (no macOS dialogs) and
-  it is then browsed as a folder. Shares the app mounted are unmounted on disconnect.
+  it is then browsed as a folder. Shares the app mounted are unmounted on Disconnect,
+  not when a tab or window closes, and only once nothing else in the app is connected to that
+  server.
 
 ## Browsing
 
 - Two panes, side by side or top and bottom (toolbar buttons or the View menu), or a
   single pane (⌥⌘U); the divider drags (double-click: back to half and half). Each pane has
   its own place (this Mac or one server), a tab showing it,
-  a path bar under its tabs (right-click a folder for Open in New Tab, Open in Other Pane, Add to
-  Favorites, Copy Path, Open in Terminal; drop files on a folder in it to move or copy them
+  a path bar under its tabs (right-click a folder for Open in New Tab, Open in New Window, Open in
+  Other Pane, Add to Favorites, Copy Path, Open in Terminal; drop files on a folder in it to move or copy them
   there) and Name / Date Modified / Size / Kind columns whose widths drag at the header's edges
   (each at least 50 pt, Name at least 140 pt; columns that don't fit are left out, Kind first,
   then Date). Sorting by any column,
@@ -144,6 +146,12 @@ sets itself wins.
 - Folders opened with the app (`open -a FlyExplorer <folder>`, Finder's Open With, or a
   folder dropped on the Dock icon) open in a new tab of the front window; a file or an app
   opens its folder with it selected. Links that aren't files on this Mac are ignored.
+- Open in New Window (right-click a folder in a pane, the path bar, or a sidebar folder, disk or
+  share; File menu; no shortcut to start with) opens the folder in the left pane of a window of
+  its own, with the view and sorting it had; the window it came from stays as it was. For a
+  file (File menu), its folder opens with the file selected. A server folder connects again
+  there (if that fails, the window shows the home folder). Not available for a tab that is
+  still connecting.
 - Each pane has its own row of tabs; each tab keeps its own place, connection, history,
   selection and view. Pinned tabs sit first, show only their icon and can't be closed with ⌘W.
   Opening something never replaces a tab: Open in Other Pane, a new connection, a server or
@@ -151,8 +159,13 @@ sets itself wins.
   last tab (or Close All Tabs) leaves the pane empty; once both panes are empty (in Single
   Pane, the one on screen), ⌘W closes the window (the Dock icon then opens a fresh one).
   Closed tabs (up to 30, rebuild choice) come back with Reopen Closed Tab; a server tab
-  reconnects. A server connection is closed
-  once no tab uses it. Tabs drag to a new place in their row, or onto the other pane's row
+  reconnects. Closing a tab or a window never disconnects a server: the connection stays open
+  (a share stays mounted) and the next tab that opens the server, in any window, takes it back;
+  one the server dropped meanwhile is opened again. Disconnect (⌘E, the tab's ⏏) takes the tab
+  off its server and disconnects it unless another tab shares the connection. The ⏏ on a
+  connected server in the sidebar (also in its right-click menu) disconnects it in every window,
+  with or without a tab, and File ▸ Disconnect All Servers does so for all. Quitting ends every
+  connection but leaves shares mounted. Tabs drag to a new place in their row, or onto the other pane's row
   (or anywhere over the other pane, an empty one too) to move there; pinned tabs stay in front.
 - Views: list (columns, sortable), icons (a grid, file type on the icon) and columns (one
   column per folder level down to the current folder, the last one listing it).
@@ -197,7 +210,10 @@ sets itself wins.
   the Size column; a setting does it for every folder on this Mac.
 - Workspaces save both panes with all their tabs (place, server favorite, view, pinned) and
   which pane was active; opening one reconnects server tabs with the Keychain password. They
-  are listed in the sidebar and the Workspaces menu.
+  are listed in the sidebar and the Workspaces menu. Opening one replaces the window's tabs;
+  Open in New Window (right-click it in the sidebar, or the Workspaces menu) opens it beside
+  them in a window of its own. With every window closed, choosing a workspace in the menu
+  opens a window for it.
 - Window titles (hidden on the window itself; shown in Mission Control, the Window menu and
   the Dock menu): a window that opened, saved or updated a workspace is named after it, however
   its tabs change afterwards, until it opens another workspace, the workspace is deleted or
@@ -312,7 +328,7 @@ copies to the Trash (on servers they are deleted); undoing a move moves the item
 undoing Move to Trash puts the items back where they were. A folder that was merged into a
 folder already there is left as it is by undo, so what was in it before isn't taken away.
 Permanent deletes, Empty Trash and Sync can't be undone. The menu names the step (“Undo Rename of “a.txt””). Steps that
-need a server are dropped when it is disconnected (rebuild rules, **estimated**).
+need a server are dropped once no tab of the window shows it (rebuild rules, **estimated**).
 
 ## Updates
 

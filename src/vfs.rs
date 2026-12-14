@@ -120,6 +120,11 @@ pub trait Vfs: Send {
     fn reconnect(&mut self) -> Res<()> {
         Ok(())
     }
+    /// Makes a connection no tab has shown for a while ready for use: checks it, and opens it
+    /// again when the server closed it.
+    fn resume(&mut self) -> Res<()> {
+        self.reconnect()
+    }
     /// Details for Get Info. The default reads them from the parent folder's listing.
     fn info(&mut self, path: &str) -> Res<Info> {
         if let Some(p) = self.local_path(path) {

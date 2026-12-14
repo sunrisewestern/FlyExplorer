@@ -20,10 +20,12 @@
   - Side-by-side, top-bottom, or single-pane views with clear active-pane focus styling.
   - Tabbed browsing in both panes with pinned tabs, drag-to-reorder and cross-pane tab movement, closed-tab reopening (`⇧⌘T`), and tab-close (`×`) support on every tab.
   - Multiple independent windows (`⌘N`) with session persistence remembering open tabs, window size, window position, and maximized state across restarts.
+  - **Open in New Window** for any folder or saved Workspace, from its right-click menu or the menu bar.
   - Closing all windows keeps FlyExplorer running in the Dock and menu bar; clicking the Dock icon restores the last closed window layout.
 
 - **Remote Protocols & Folder Sync**
   - Built-in support for **FTP**, **FTPS**, **SFTP** (with TCP keepalive, automatic reconnect on transport drops, and `~/.ssh/config` host lookup), **WebDAV / WebDAVS**, and **SMB**.
+  - Servers stay connected when their tabs or windows close; disconnect them yourself with `⌘E`, the ⏏ in the sidebar, or **File ▸ Disconnect All Servers**.
   - Passwords saved securely in the macOS Keychain.
   - Optional per-server accent color markers in tabs, path bar, and sidebar.
   - Interactive two-pane folder comparison and sync (`Sync to…`), with optional `rsync` acceleration over SFTP.

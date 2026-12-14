@@ -57,6 +57,8 @@
     {"name": "quick open / find / go to folder", "group": "controls", "value": "Cmd+P / Cmd+F / Shift+Cmd+G", "estimated": true},
     {"name": "undo / redo", "group": "controls", "value": "Cmd+Z / Shift+Cmd+Z", "estimated": true},
     {"name": "pane commands", "group": "controls", "value": "Cmd+U swap, Shift+Cmd+U clone, Option+Cmd+O open in other pane (new tab), Shift+Cmd+B Mirror, Option+Cmd+U single pane", "estimated": true},
+    {"name": "open in new window", "group": "browsing", "value": "a folder (pane, path bar, sidebar, File menu) or a workspace (sidebar, Workspaces menu) opens in a window of its own; server folders connect again there; no default shortcut", "estimated": true},
+    {"name": "disconnecting", "group": "connections", "value": "only by hand: Cmd+E or the tab's eject button, the eject button of a connected server in the sidebar (every window), or File > Disconnect All Servers; closing tabs or windows keeps servers connected and shares mounted", "source": "the person's request"},
     {"name": "pane layouts", "group": "browsing", "value": "side by side, top and bottom, single pane", "estimated": true},
     {"name": "list columns", "group": "look", "value": "Name, Date Modified, Size, Kind; widths 170/80/120 pt to start, draggable, each at least 50 pt, Name at least 140 pt", "estimated": true},
     {"name": "back / forward input", "group": "controls", "value": "Cmd+[ / Cmd+], mouse buttons 4/5 (one step per press, pane under the pointer), two-finger sideways swipe", "estimated": true},

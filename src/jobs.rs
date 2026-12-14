@@ -27,7 +27,7 @@ pub enum Msg {
     SubListed { uid: u64, seq: u64, token: u64, rel: String, result: Res<Vec<Entry>>, quiet: bool },
     Connected {
         uid: u64,
-        result: Res<(Box<dyn Vfs>, String)>,
+        result: Res<(Conn, String)>,
         fav: Favorite,
         goto: Option<String>,
     },
@@ -305,6 +305,14 @@ impl Drop for Claim {
 }
 
 impl Work {
+    fn uses(&self, c: &Conn) -> bool {
+        match self {
+            Work::Transfer { src, dst, .. } | Work::Sync { src, dst, .. } | Work::Rsync { src, dst, .. } => Arc::ptr_eq(src, c) || Arc::ptr_eq(dst, c),
+            Work::Delete { conn, .. } | Work::Trash { conn, .. } => Arc::ptr_eq(conn, c),
+            Work::Ops(ops) => ops.iter().any(|op| op.uses(c)),
+        }
+    }
+
     /// The places on this Mac this work reads or changes, with links followed: one per folder
     /// is enough to tell the disk. Mounts nothing, but may wait for a connection.
     fn places(&self) -> Vec<PathBuf> {
@@ -370,7 +378,9 @@ fn real_path(path: &std::path::Path) -> PathBuf {
 }
 
 pub fn spawn(id: u64, work: Work, retry: Retry, cancel: Arc<AtomicBool>, tx: Sender<Msg>, ctx: egui::Context) {
+    let busy = crate::connections::busy(|conn| work.uses(conn));
     std::thread::spawn(move || {
+        let _busy = busy;
         let (working, work) = match Working::new(&work) {
             Ok(working) => (working, work),
             Err(e) => {

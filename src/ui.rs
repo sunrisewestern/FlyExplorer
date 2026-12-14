@@ -3,7 +3,7 @@
 //! the native one (menu.rs).
 
 use crate::actions::Action;
-use crate::app::{group_label, App, Dialog, DropTarget, InlineEdit, InlineKind, Marquee, SideDrag, SortKey};
+use crate::app::{group_label, App, Dialog, DropTarget, InlineEdit, InlineKind, Marquee, SideDrag, SortKey, WindowRequest};
 use crate::settings::{GroupBy, ListColumn, Settings, Split, ViewMode};
 use crate::sidebar::{GroupKind, Item as SItem};
 use crate::vfs::{self, Entry};
@@ -583,6 +583,7 @@ enum Cmd {
     CopyText(String),
     PathTerminal(String),
     OpenFolderTab(String, bool),
+    PathNewWindow(String),
     Back,
     Forward,
     TabDrag(u64),
@@ -634,6 +635,7 @@ fn entry_menu(ui: &mut egui::Ui, app: &App, e: &Entry, local_like: bool, cmds: &
         });
     } else {
         act_button(ui, app, OpenInNewTab, cmds);
+        act_button(ui, app, OpenInNewWindow, cmds);
     }
     act_button(ui, app, OpenInOtherPane, cmds);
     ui.separator();
@@ -1064,6 +1066,9 @@ impl App {
             Reveal(String),
             MoveTo(usize, usize, usize),
             OpenWorkspace(usize),
+            OpenWorkspaceInWindow(usize),
+            DisconnectServer(u64),
+            OpenInWindow(SItem),
             UpdateWorkspace(usize),
             RenameWorkspace(usize),
             DeleteWorkspace(usize),
@@ -1134,6 +1139,10 @@ impl App {
                                 todo.push(Do::OpenWorkspace(wi));
                                 ui.close();
                             }
+                            if ui.button("Open in New Window").clicked() {
+                                todo.push(Do::OpenWorkspaceInWindow(wi));
+                                ui.close();
+                            }
                             if ui.add_enabled(!app.no_tabs_open(), egui::Button::new("Update with Current Tabs")).clicked() {
                                 todo.push(Do::UpdateWorkspace(wi));
                                 ui.close();
@@ -1195,6 +1204,10 @@ impl App {
                         resp.context_menu(|ui| {
                             if ui.button("Open in New Tab").clicked() {
                                 todo.push(Do::OpenDevice(path.clone(), Some(a)));
+                                ui.close();
+                            }
+                            if ui.button("Open in New Window").clicked() {
+                                todo.push(Do::OpenInWindow(SItem::Folder { name: String::new(), path: path.clone() }));
                                 ui.close();
                             }
                             if ui.button("Open in Other Pane").clicked() {
@@ -1289,13 +1302,35 @@ impl App {
                         SItem::Remote { fav, path, .. } => (pane.server.as_ref().map(|s| s.id == *fav).unwrap_or(false) && pane.path == *path, String::new(), Ic::Folder),
                     };
                     let title = it.title(&app.favorites);
-                    let resp = side_row(ui, current, &title, &hint, |p, c| {
+                    // a server stays connected when its tabs close: the button disconnects it
+                    let connected = match it {
+                        SItem::Server { fav } => app.favorites.iter().find(|f| f.id == *fav).is_some_and(crate::connections::is_open),
+                        _ => false,
+                    };
+                    let look = RowLook { hint: &hint, room: if connected { 22.0 } else { 0.0 }, ..Default::default() };
+                    let resp = side_row_with(ui, current, &title, look, |p, c| {
                         icon(p, c, ic, fav_accent.unwrap_or(pal.side_icon));
                         if let SItem::Remote { .. } = it {
                             p.circle_filled(c + Vec2::new(6.0, 5.0), 3.0, fav_accent.unwrap_or(pal.success));
                         }
                     });
                     rows.push((resp.rect, gi, Some(ii)));
+                    let mut disconnect_clicked = false;
+                    if let (true, SItem::Server { fav }) = (connected, it) {
+                        let x = resp.rect.right() - if hint.is_empty() { 24.0 } else { 62.0 };
+                        let b = Rect::from_center_size(Pos2::new(x, resp.rect.center().y), Vec2::splat(20.0));
+                        #[cfg(test)]
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test-disconnect").with(fav), b));
+                        let r = ui.interact(b, ui.scope_id().with(("disconnect-server", gi, ii)), Sense::click());
+                        if r.hovered() {
+                            ui.painter().rect_filled(b, CornerRadius::same(5), pal.surface_active);
+                        }
+                        icon(ui.painter(), b.center(), Ic::Eject, pal.text_dim);
+                        if r.on_hover_text(format!("Disconnect “{title}”")).clicked() {
+                            disconnect_clicked = true;
+                            todo.push(Do::DisconnectServer(*fav));
+                        }
+                    }
                     if let Some(DropTarget::Sidebar { group, index }) = &hover {
                         let _ = (group, index);
                     }
@@ -1313,7 +1348,7 @@ impl App {
                             .unwrap_or_default(),
                     };
                     let resp = resp.on_hover_text(tipt);
-                    if resp.clicked() {
+                    if resp.clicked() && !disconnect_clicked {
                         let mods = ui.input(|i| i.modifiers);
                         todo.push(Do::Open(gi, ii, mods.command.then_some(a)));
                     }
@@ -1331,6 +1366,10 @@ impl App {
                             todo.push(Do::Open(gi, ii, Some(a)));
                             ui.close();
                         }
+                        if !is_server && ui.button("Open in New Window").clicked() {
+                            todo.push(Do::OpenInWindow(it.clone()));
+                            ui.close();
+                        }
                         if ui.button(if is_server { "Connect in Other Pane" } else { "Open in Other Pane" }).clicked() {
                             todo.push(Do::Open(gi, ii, Some(1 - a)));
                             ui.close();
@@ -1338,6 +1377,10 @@ impl App {
                         ui.separator();
                         match it {
                             SItem::Server { fav } => {
+                                if ui.add_enabled(connected, egui::Button::new("Disconnect")).clicked() {
+                                    todo.push(Do::DisconnectServer(*fav));
+                                    ui.close();
+                                }
                                 if ui.button("Edit Server…").clicked() {
                                     todo.push(Do::EditServer(*fav));
                                     ui.close();
@@ -1557,6 +1600,13 @@ impl App {
                         self.open_workspace(&w);
                     }
                 }
+                Do::OpenWorkspaceInWindow(i) => {
+                    if let Some(w) = self.workspaces.get(i).cloned() {
+                        self.want_new_window = Some(WindowRequest::Workspace(w));
+                    }
+                }
+                Do::DisconnectServer(id) => self.want_disconnect = self.favorites.iter().find(|f| f.id == id).cloned().map(Some),
+                Do::OpenInWindow(it) => self.open_sidebar_item_in_window(&it),
                 Do::UpdateWorkspace(i) => {
                     if self.no_tabs_open() {
                         continue;
@@ -1818,6 +1868,7 @@ impl App {
                     let to = if other { 1 - idx } else { idx };
                     self.open_path_in_tab(idx, to, path, None);
                 }
+                Cmd::PathNewWindow(path) => self.open_path_in_window(idx, path, None),
                 Cmd::TabDrag(uid) => self.tab_drag = Some((idx, uid)),
                 Cmd::Back => self.go_back(idx),
                 Cmd::Forward => self.go_forward(idx),
@@ -1875,7 +1926,7 @@ fn side_row_with(ui: &mut egui::Ui, selected: bool, label: &str, look: RowLook, 
         painter.rect_filled(pill, CornerRadius::same(7), pal.surface_hover);
     }
     paint_icon(&painter, Pos2::new(rect.left() + indent + 30.0, rect.center().y));
-    let right = if hint.is_empty() { rect.right() - 12.0 - room } else { rect.right() - 52.0 };
+    let right = if hint.is_empty() { rect.right() - 12.0 - room } else { rect.right() - 52.0 - room };
     let clipped = painter.with_clip_rect(Rect::from_x_y_ranges(rect.left()..=right, rect.y_range()));
     let name = clipped.text(
         Pos2::new(rect.left() + indent + 48.0, rect.center().y),
@@ -2401,6 +2452,10 @@ impl App {
                 ui.set_min_width(200.0);
                 if ui.button("Open in New Tab").clicked() {
                     cmds.push(Cmd::PathNewTab(path.clone(), false));
+                    ui.close();
+                }
+                if ui.add_enabled(!p.connecting(), egui::Button::new("Open in New Window")).clicked() {
+                    cmds.push(Cmd::PathNewWindow(path.clone()));
                     ui.close();
                 }
                 if ui.button("Open in Other Pane").clicked() {
@@ -3473,6 +3528,10 @@ impl App {
                                     cmds.push(Cmd::OpenFolderTab(full.clone(), false));
                                     ui.close();
                                 }
+                                if ui.button("Open in New Window").clicked() {
+                                    cmds.push(Cmd::PathNewWindow(full.clone()));
+                                    ui.close();
+                                }
                                 if ui.button("Open in Other Pane").clicked() {
                                     cmds.push(Cmd::OpenFolderTab(full.clone(), true));
                                     ui.close();
@@ -3865,6 +3924,11 @@ impl App {
                     self.open_workspace(&w);
                 }
             }
+            MenuCmd::WorkspaceInNewWindow(i) => {
+                if let Some(w) = self.workspaces.get(i).cloned() {
+                    self.want_new_window = Some(WindowRequest::Workspace(w));
+                }
+            }
             MenuCmd::Template(path) => {
                 let a = self.active;
                 self.start_inline_template(a, path);
@@ -3987,10 +4051,14 @@ impl eframe::App for crate::app::AppHost {
                 MenuCmd::Act(Action::NewWindow) => {
                     self.open_new_window(ctx, None);
                 }
+                // needs no window, and like New Window isn't held up by a dialog in one
+                MenuCmd::WorkspaceInNewWindow(i) => self.open_workspace_window(ctx, i),
+                MenuCmd::Workspace(i) if !self.root_visible => self.open_workspace_window(ctx, i),
                 MenuCmd::Act(Action::Settings | Action::Connect) if !self.root_visible => {
                     self.reopen_last_window(ctx);
                     self.root.apply_menu_cmd(cmd, ctx);
                 }
+                MenuCmd::Act(Action::DisconnectAll) if !self.root_visible => self.disconnect_servers(None),
                 MenuCmd::Act(Action::CheckForUpdates) if !self.root_visible => {
                     self.reopen_last_window(ctx);
                     self.check_for_updates(true);
@@ -4034,7 +4102,7 @@ impl eframe::App for crate::app::AppHost {
                 self.root.sidebar.save();
                 if !self.extras.is_empty() {
                     // the window goes away (with no other window it is only hidden, to come back)
-                    self.root.panes.stop_background();
+                    self.root.put_away();
                     let (_, mut promoted) = self.extras.remove(0);
                     promoted.menu = self.root.menu.take();
                     promoted.ns_view = self.root.ns_view.take();
@@ -4062,7 +4130,7 @@ impl eframe::App for crate::app::AppHost {
 
         let mut close_indices = Vec::new();
         let mut focused_override = None;
-        let mut new_win_from_extra = false;
+        let mut new_win_from_extra = None;
         for (idx, (vp_id, win)) in self.extras.iter_mut().enumerate() {
             if win.title_sent.is_empty() {
                 win.title_sent = win.window_title();
@@ -4088,9 +4156,8 @@ impl eframe::App for crate::app::AppHost {
                     focused_override = Some(idx + 1);
                 }
                 win.frame_ui(vp_ui);
-                if win.want_new_window {
-                    win.want_new_window = false;
-                    new_win_from_extra = true;
+                if let Some(what) = win.want_new_window.take() {
+                    new_win_from_extra = Some(what);
                 }
                 if win.want_close_window || vp_ctx.input(|i| i.viewport().close_requested()) {
                     win.want_close_window = false;
@@ -4106,7 +4173,7 @@ impl eframe::App for crate::app::AppHost {
         }
         if !close_indices.is_empty() {
             for idx in close_indices.into_iter().rev() {
-                self.extras.remove(idx).1.panes.stop_background();
+                self.extras.remove(idx).1.put_away();
             }
             ctx.request_repaint();
             if self.focused > self.extras.len() {
@@ -4114,9 +4181,14 @@ impl eframe::App for crate::app::AppHost {
             }
             self.save_all_sessions();
         }
-        if self.root.want_new_window || new_win_from_extra {
-            self.root.want_new_window = false;
-            self.open_new_window(&ctx, None);
+        let windows = std::iter::once(&mut self.root).chain(self.extras.iter_mut().map(|(_, win)| win));
+        let disconnect: Vec<_> = windows.filter_map(|win| win.want_disconnect.take()).collect();
+        for server in disconnect {
+            self.disconnect_servers(server.as_ref());
+            ctx.request_repaint();
+        }
+        if let Some(what) = self.root.want_new_window.take().or(new_win_from_extra) {
+            self.open_window_showing(&ctx, what);
         }
 
         if self.extras_need_glass {
@@ -4653,6 +4725,34 @@ mod tests {
         app.panes[0].path = old_path;
         app.clip = None;
         app.dialog = None;
+    }
+
+    #[test]
+    fn a_connected_server_is_disconnected_from_the_sidebar() {
+        let (mut fav, conn, _) = crate::connections::tests::fake("sidebar", false);
+        fav.id = 7;
+        let ctx = egui::Context::default();
+        let png = std::env::temp_dir().join(format!("flyexplorer-sidebar-{}.png", std::process::id()));
+        let mut app = App::with_ctx_window(ctx.clone(), Some(png), false);
+        app.favorites = vec![fav.clone()];
+        app.sidebar.groups = vec![crate::sidebar::Group { id: 1, name: "Servers".into(), kind: GroupKind::Servers, items: vec![SItem::Server { fav: 7 }], collapsed: false }];
+        app.settings.sidebar_hidden = false;
+        let button = |ctx: &egui::Context| ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("test-disconnect").with(7u64)));
+
+        // ---- no tab shows the server, and it can still be disconnected
+        crate::connections::set_aside(&conn.upgrade().unwrap());
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        let tabs = app.panes.all().count();
+        click(&ctx, &mut app, button(&ctx).expect("no Disconnect button").center());
+        assert_eq!(app.want_disconnect.take().flatten().map(|f| f.id), Some(7));
+        assert_eq!(app.panes.all().count(), tabs, "the click must not open the server too");
+
+        // ---- once disconnected the button is gone
+        crate::connections::close_idle(&fav);
+        ctx.data_mut(|d| d.remove::<Rect>(egui::Id::unique("test-disconnect").with(7u64)));
+        frame(&ctx, &mut app, vec![]);
+        assert!(button(&ctx).is_none());
     }
 
     #[test]

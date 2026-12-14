@@ -346,6 +346,14 @@ impl Vfs for SftpVfs {
             let _ = c.wait();
         }
     }
+    fn resume(&mut self) -> Res<()> {
+        // a connection lost while the Mac slept may never answer: don't wait for it
+        let usual = self.session.timeout();
+        self.session.set_timeout(5_000);
+        self.reconnect()?;
+        self.session.set_timeout(usual);
+        Ok(())
+    }
     fn reconnect(&mut self) -> Res<()> {
         if self.sftp.realpath(Path::new(".")).is_ok() {
             self.last_io = Instant::now();

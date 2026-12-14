@@ -2,6 +2,7 @@
 //! undo. Drawing lives in ui.rs, dialogs in dialogs.rs.
 
 use crate::actions::Action;
+use crate::connections;
 use crate::favorites::{self, Favorite, Protocol};
 use crate::jobs::{self, lock, Conn, Item, Kind, Msg, Op, Output, Retry, Work};
 use crate::settings::{self, GroupBy, Policy, SavedClosedTab, Session, Settings, ViewMode, WindowSession, Workspace, WsTab};
@@ -880,6 +881,15 @@ pub enum Dialog {
     Update(crate::update::Release),
 }
 
+/// What a new window starts with.
+pub enum WindowRequest {
+    /// The home folder, like ⌘N.
+    Fresh,
+    /// One folder. For a server, `tab` has no connection yet: the new window makes its own.
+    Folder { tab: Box<Pane>, select: Option<String> },
+    Workspace(Workspace),
+}
+
 pub struct App {
     pub panes: Panes,
     pub active: usize,
@@ -966,7 +976,10 @@ pub struct App {
     pub win_pos: Option<[f32; 2]>,
     pub win_size: [f32; 2],
     pub win_maximized: bool,
-    pub want_new_window: bool,
+    /// A new window was asked for here; `AppHost` opens it.
+    pub want_new_window: Option<WindowRequest>,
+    /// A server to disconnect in every window, or (Some(None)) all of them; `AppHost` does it.
+    pub want_disconnect: Option<Option<Favorite>>,
     pub want_close_window: bool,
     pub is_secondary: bool,
     pub managed_by_host: bool,
@@ -1158,7 +1171,8 @@ impl App {
             win_pos: None,
             win_size: [1240.0, 760.0],
             win_maximized: false,
-            want_new_window: false,
+            want_new_window: None,
+            want_disconnect: None,
             want_close_window: false,
             is_secondary: !init_global,
             managed_by_host: false,
@@ -1480,7 +1494,7 @@ impl App {
         self.navigate_uid(uid, path, false, select, false);
     }
 
-    /// Gives a tab a new connection; the old one closes when no other tab uses it.
+    /// Gives a tab a new connection; the old one is set aside when no other tab uses it.
     fn set_conn(&mut self, uid: u64, conn: Conn, on_server: bool) {
         let Some(p) = self.panes.by_uid(uid) else { return };
         p.on_server = on_server;
@@ -1488,22 +1502,92 @@ impl App {
         self.release(old);
     }
 
-    /// Closes a connection no tab uses any more, and forgets undo steps that need it.
+    /// Sets aside a connection no tab uses any more (it stays open, see `connections`), and
+    /// forgets undo steps that need it: another window may take it over.
     fn release(&mut self, conn: Conn) {
         if self.panes.uses(&conn) {
             return;
         }
-        let keep = |e: &UndoEntry| !e.undo.iter().chain(e.redo.iter()).any(|op| op.uses(&conn));
-        self.undo.retain(keep);
-        self.redo.retain(keep);
-        std::thread::spawn(move || lock(&conn).disconnect());
+        self.forget_undo(&conn);
+        connections::set_aside(&conn);
     }
 
+    fn forget_undo(&mut self, conn: &Conn) {
+        let keep = |e: &UndoEntry| !e.undo.iter().chain(e.redo.iter()).any(|op| op.uses(conn));
+        self.undo.retain(keep);
+        self.redo.retain(keep);
+    }
+
+    /// Forgets what would connect a disconnected server again: undoing, and pasting from it.
+    pub fn forget(&mut self, conn: &Conn) {
+        self.forget_undo(conn);
+        if self.clip.as_ref().is_some_and(|c| Arc::ptr_eq(&c.conn, conn)) {
+            self.clip = None;
+        }
+    }
+
+    /// A connection that came for a window which is gone stays open.
+    fn keep_answer(msg: &Msg) {
+        if let Msg::Connected { uid, result: Ok((conn, _)), .. } = msg {
+            if connections::cancelled(*uid) {
+                connections::close(conn);
+            } else {
+                connections::set_aside(conn);
+            }
+        }
+    }
+
+    /// The window goes away: its background work stops, its servers stay connected.
+    pub fn put_away(&mut self) {
+        self.panes.stop_background();
+        // answers still to come find the receiver gone (see `connect_uid`)
+        let rx = std::mem::replace(&mut self.rx, channel().1);
+        for msg in rx.try_iter() {
+            Self::keep_answer(&msg);
+        }
+        drop(rx);
+        for p in self.panes.all() {
+            connections::set_aside(&p.conn);
+        }
+    }
+
+    /// Takes this window's tabs off a server, or (None) off every server.
+    pub fn leave_servers(&mut self, server: Option<&Favorite>) {
+        let leaves = |p: &Pane| p.is_remote() && p.server.as_ref().is_some_and(|s| server.is_none_or(|gone| connections::same_server(s, gone)));
+        let uids: Vec<u64> = self.panes.all().filter(|p| leaves(p)).map(|p| p.uid).collect();
+        for uid in uids {
+            self.disconnect_tab(uid);
+        }
+    }
+
+    /// Takes a tab off its server, which is disconnected unless another tab still shows it.
     pub fn disconnect(&mut self, side: usize) {
-        let uid = self.panes[side].uid;
-        self.set_conn(uid, local_conn(), false);
+        let server = self.panes[side].server.clone();
+        self.disconnect_tab(self.panes[side].uid);
+        // what closed tabs left open on it goes too
+        if let Some(server) = server {
+            for conn in connections::close_idle(&server) {
+                self.forget(&conn);
+            }
+        }
+    }
+
+    fn disconnect_tab(&mut self, uid: u64) {
         let home = home_path();
-        let p = &mut self.panes[side];
+        let Some(p) = self.panes.by_uid(uid) else { return };
+        if p.connecting() {
+            connections::cancel(uid);
+        }
+        p.stop_background();
+        p.size_cancel = Arc::new(AtomicBool::new(false));
+        p.sizes.clear();
+        p.sizing.clear();
+        p.entries.clear();
+        p.selected.clear();
+        p.secret.clear();
+        p.placeholder = false;
+        p.on_server = false;
+        let old = std::mem::replace(&mut p.conn, local_conn());
         p.protocol = None;
         p.server = None;
         p.home = home.clone();
@@ -1514,7 +1598,11 @@ impl App {
         p.cols.clear();
         p.fold_all();
         p.path = home.clone();
-        self.navigate(side, home, false, None);
+        if !self.panes.uses(&old) {
+            self.forget(&old);
+            connections::close(&old);
+        }
+        self.navigate_uid(uid, home, false, None, false);
     }
 
     /// Connects in a new tab (never in place of an open one). Returns the new tab.
@@ -1536,7 +1624,7 @@ impl App {
         uid
     }
 
-    pub fn connect_uid(&mut self, uid: u64, fav: Favorite, goto: Option<String>) {
+    pub fn connect_uid(&mut self, uid: u64, mut fav: Favorite, goto: Option<String>) {
         let Some(p) = self.panes.by_uid(uid) else { return };
         p.seq += 1;
         p.loading = Some(format!("Connecting to {}…", fav.display_name()));
@@ -1544,8 +1632,11 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let result = open_connection(&fav);
-            let _ = tx.send(Msg::Connected { uid, result, fav, goto });
+            let result = connections::open(&mut fav);
+            if let Err(unsent) = tx.send(Msg::Connected { uid, result, fav, goto }) {
+                // the window was closed meanwhile
+                Self::keep_answer(&unsent.0);
+            }
             ctx.request_repaint();
         });
     }
@@ -2527,24 +2618,33 @@ impl App {
         }
     }
 
-    fn on_connected(&mut self, uid: u64, result: Res<(Box<dyn Vfs>, String)>, fav: Favorite, goto: Option<String>) {
+    fn on_connected(&mut self, uid: u64, result: Res<(Conn, String)>, fav: Favorite, goto: Option<String>) {
         let dialog_target = match &self.dialog {
             Some(Dialog::Connect { target, .. }) => *target,
             _ => None,
         };
         let title = fav.display_name();
+        // disconnected while it was still connecting
+        if connections::cancelled(uid) {
+            if let Ok((conn, _)) = result {
+                connections::close(&conn);
+            }
+            if let Some(Dialog::Connect { busy, .. }) = self.dialog.as_mut().filter(|_| dialog_target == Some(uid)) {
+                *busy = false;
+            }
+            return;
+        }
         match result {
-            Ok((v, home)) => {
+            Ok((conn, home)) => {
                 if self.panes.side_of(uid).is_none() {
                     // the tab was closed meanwhile
-                    let mut v = v;
-                    std::thread::spawn(move || v.disconnect());
+                    connections::set_aside(&conn);
                     return;
                 }
                 if dialog_target == Some(uid) {
                     self.dialog = None;
                 }
-                self.set_conn(uid, Arc::new(Mutex::new(v)), true);
+                self.set_conn(uid, conn, true);
                 let start = goto.unwrap_or(home);
                 let mut server = fav.clone();
                 server.password.clear();
@@ -2561,12 +2661,14 @@ impl App {
                 p.entries.clear();
                 p.cols.clear();
                 p.path = start.clone();
+                // a file to select, when the tab was opened for one (see `show_in_new_window`)
+                let select = p.pending_select.take();
                 if let Some(side) = self.panes.side_of(uid) {
                     if self.panes[side].uid == uid {
                         self.active = side;
                     }
                 }
-                self.navigate_uid(uid, start, false, None, false);
+                self.navigate_uid(uid, start, false, select, false);
             }
             Err(e) => {
                 let mut reset = false;
@@ -2923,6 +3025,10 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let p = &mut self.panes[side];
+        // its stand-in connection would list this Mac's folder of the same path
+        if p.connecting() {
+            return;
+        }
         let (uid, here) = (p.uid, p.path.clone());
         if !p.cloud_checks.is_empty() && vfs::parent(path).as_deref() == Some(here.as_str()) {
             // a preview: the folder previewed before stops being looked through
@@ -3631,13 +3737,25 @@ impl App {
     /// pane or the other one.
     pub fn open_in_tab(&mut self, other: bool) {
         let a = self.active;
-        let p = &self.panes[a];
-        let (path, select) = match p.target_items().first() {
+        let (path, select) = self.target_folder();
+        self.open_path_in_tab(a, if other { 1 - a } else { a }, path, select);
+    }
+
+    /// Opens the selected folder (or the folder of the selected file) in a new window.
+    pub fn open_in_window(&mut self) {
+        let (path, select) = self.target_folder();
+        self.open_path_in_window(self.active, path, select);
+    }
+
+    /// The selected folder, or the folder of the selected file and that file's name; with
+    /// nothing selected, the folder the active pane shows.
+    fn target_folder(&self) -> (String, Option<String>) {
+        let p = &self.panes[self.active];
+        match p.target_items().first() {
             Some(it) if it.is_dir => (it.path.clone(), None),
             Some(it) => (vfs::parent(&it.path).unwrap_or_else(|| p.path.clone()), Some(it.name.clone())),
             None => (p.path.clone(), None),
-        };
-        self.open_path_in_tab(a, if other { 1 - a } else { a }, path, select);
+        }
     }
 
     /// Opens a folder on this Mac in a new tab of the active pane; for a file (or an app
@@ -3663,6 +3781,68 @@ impl App {
         t.entries.clear();
         let uid = self.add_tab(to, t);
         self.navigate_uid(uid, path, false, select, false);
+    }
+
+    /// Opens a folder of `from`'s place in a new window. A server folder gets a connection of
+    /// its own there: a window closing its tabs must not disconnect another window's.
+    pub fn open_path_in_window(&mut self, from: usize, path: String, select: Option<String>) {
+        let src = &self.panes[from];
+        if src.connecting() {
+            return;
+        }
+        let mut tab = src.twin();
+        tab.conn = local_conn();
+        tab.on_server = false;
+        tab.path = path;
+        tab.entries.clear();
+        self.want_new_window = Some(WindowRequest::Folder { tab: Box::new(tab), select });
+    }
+
+    /// Opens a sidebar folder, on this Mac or a server, in a new window.
+    pub fn open_sidebar_item_in_window(&mut self, item: &crate::sidebar::Item) {
+        use crate::sidebar::Item as S;
+        let mut tab = match item {
+            S::Folder { path, .. } => Pane::local(path.clone()),
+            S::Remote { fav, path, .. } => {
+                let Some(mut f) = self.favorites.iter().find(|f| f.id == *fav).cloned() else { return };
+                f.password.clear();
+                let mut t = Pane::local(path.clone());
+                t.title = f.display_name();
+                t.protocol = Some(f.protocol);
+                t.server = Some(f);
+                t
+            }
+            S::Server { .. } => return,
+        };
+        tab.view = self.panes[self.active].view;
+        self.want_new_window = Some(WindowRequest::Folder { tab: Box::new(tab), select: None });
+    }
+
+    /// Puts what was asked for into this window, which has just opened.
+    pub fn show_in_new_window(&mut self, what: WindowRequest) {
+        match what {
+            WindowRequest::Fresh => {}
+            WindowRequest::Workspace(ws) => self.open_workspace(&ws),
+            WindowRequest::Folder { mut tab, select } => {
+                // in place of the home folder a fresh window starts with
+                self.panes.sides[0] = Side { tabs: vec![Pane::blank()], cur: 0 };
+                let path = tab.path.clone();
+                match tab.server.clone() {
+                    Some(mut f) => {
+                        f.password = if tab.secret.is_empty() { favorites::load_password(&f) } else { tab.secret.clone() };
+                        // like a workspace's server tab: kept in the session while it connects,
+                        // and back to this Mac if that fails
+                        tab.pending_select = select;
+                        let uid = self.add_tab(0, *tab);
+                        self.connect_uid(uid, f, Some(path));
+                    }
+                    None => {
+                        let uid = self.add_tab(0, *tab);
+                        self.navigate_uid(uid, path, false, select, false);
+                    }
+                }
+            }
+        }
     }
 
     pub fn set_view(&mut self, v: ViewMode) {
@@ -4077,7 +4257,7 @@ impl App {
             // an empty panel: only what makes or finds a tab
             return matches!(
                 action,
-                NewWindow | CloseWindow | CloseTab | NewTab | ReopenTab | Connect | Settings | CheckForUpdates | QuickOpen | OpenTemplatesFolder | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
+                NewWindow | CloseWindow | CloseTab | NewTab | ReopenTab | Connect | DisconnectAll | Settings | CheckForUpdates | QuickOpen | OpenTemplatesFolder | SwitchPane | SwapPanes | SideBySide | TopBottom | SinglePane | ToggleSidebar | CustomizeToolbar | ShowHidden | KeepFoldersFirst | AutoSizes | SyncBrowsing | SaveWorkspace | EmptyTrash | Undo | Redo | Home
             ) && match action {
                 // with no tab open anywhere in the window, ⌘W closes the window
                 CloseTab => self.no_tabs_open(),
@@ -4086,6 +4266,7 @@ impl App {
                 Undo => !self.undo.is_empty(),
                 Redo => !self.redo.is_empty(),
                 CheckForUpdates => !self.checking_updates,
+                DisconnectAll => connections::any_open(),
                 _ => true,
             };
         }
@@ -4104,11 +4285,14 @@ impl App {
             CopyToOther | MoveToOther => sel && other_open,
             SyncTo => other_open,
             Disconnect => p.is_remote(),
+            DisconnectAll => connections::any_open(),
             Undo => !self.undo.is_empty(),
             Redo => !self.redo.is_empty(),
             Back => !p.back.is_empty(),
             Forward => !p.fwd.is_empty(),
             Up => vfs::parent(&p.path).is_some(),
+            // a tab still connecting has no folder to show yet
+            OpenInNewWindow => !p.connecting(),
             OpenInTerminal => !p.is_remote() || matches!(p.protocol, Some(Protocol::Sftp) | Some(Protocol::Smb)),
             RevealInFinder => local_like,
             CalcSize => p.entries.iter().any(|e| e.is_dir),
@@ -4187,12 +4371,13 @@ impl App {
         }
         let a = self.active;
         match action {
-            NewWindow => self.want_new_window = true,
+            NewWindow => self.want_new_window = Some(WindowRequest::Fresh),
             CloseWindow => self.want_close_window = true,
             NewTab => self.new_tab(a),
             ReopenTab => self.reopen_tab(),
             CloseAllTabs => self.close_all_tabs(a),
             OpenInNewTab => self.open_in_tab(false),
+            OpenInNewWindow => self.open_in_window(),
             Permissions => self.open_info(a),
             Cut => self.copy_items(true),
             Copy => self.copy_items(false),
@@ -4275,6 +4460,7 @@ impl App {
             EmptyTrash => self.dialog = Some(Dialog::ConfirmEmptyTrash),
             Connect => self.open_connect(a, None),
             Disconnect => self.disconnect(a),
+            DisconnectAll => self.want_disconnect = Some(None),
             Undo => self.undo_last(),
             Redo => self.redo_last(),
             SelectAll => {
@@ -4662,14 +4848,19 @@ pub fn open_connection(f: &Favorite) -> Res<(Box<dyn Vfs>, String)> {
         Protocol::Webdavs => Box::new(crate::webdav::WebDavVfs::connect(host, port, &f.username, &f.password, &f.path, true)?),
         Protocol::Smb => Box::new(crate::smb::SmbVfs::connect(host, port, &f.username, &f.password, &f.path)?),
     };
-    let uses_own_start = matches!(f.protocol, Protocol::Smb | Protocol::Webdav | Protocol::Webdavs);
-    let start = if !f.path.trim().is_empty() && !uses_own_start {
-        let p = f.path.trim();
-        if p.starts_with('/') { p.to_string() } else { vfs::join(&v.home()?, p) }
-    } else {
-        v.home()?
-    };
+    let start = start_folder(&mut *v, f)?;
     Ok((v, start))
+}
+
+/// The folder a connection to `f` starts in.
+pub fn start_folder(v: &mut dyn Vfs, f: &Favorite) -> Res<String> {
+    let uses_own_start = matches!(f.protocol, Protocol::Smb | Protocol::Webdav | Protocol::Webdavs);
+    if !f.path.trim().is_empty() && !uses_own_start {
+        let p = f.path.trim();
+        Ok(if p.starts_with('/') { p.to_string() } else { vfs::join(&v.home()?, p) })
+    } else {
+        v.home()
+    }
 }
 
 /// An update check: one for the whole app, whichever windows come and go meanwhile.
@@ -4825,6 +5016,28 @@ impl AppHost {
         }
     }
 
+    /// Disconnects a server in every window, or (None) all servers, also those no tab shows.
+    pub fn disconnect_servers(&mut self, server: Option<&Favorite>) {
+        let conns = connections::all(server);
+        for win in std::iter::once(&mut self.root).chain(self.extras.iter_mut().map(|(_, win)| win)) {
+            win.leave_servers(server);
+            conns.iter().for_each(|conn| win.forget(conn));
+        }
+        connections::close_all(server);
+    }
+
+    /// Opens a window showing a folder or a workspace (or a fresh one, like ⌘N).
+    pub fn open_window_showing(&mut self, ctx: &egui::Context, what: WindowRequest) {
+        self.open_new_window(ctx, None);
+        self.focused_app_mut().show_in_new_window(what);
+    }
+
+    pub fn open_workspace_window(&mut self, ctx: &egui::Context, index: usize) {
+        if let Some(ws) = self.root.workspaces.get(index).cloned() {
+            self.open_window_showing(ctx, WindowRequest::Workspace(ws));
+        }
+    }
+
     pub fn open_new_window(&mut self, ctx: &egui::Context, initial: Option<WindowSession>) {
         if !self.root_visible {
             if let Some(ws) = initial.as_ref() {
@@ -4848,7 +5061,7 @@ impl AppHost {
                 fresh.shared_rev = self.last_shared_rev;
                 fresh.is_secondary = false;
                 fresh.managed_by_host = true;
-                self.root.panes.stop_background();
+                self.root.put_away();
                 self.root = fresh;
                 self.pending_root_geom = Some((self.root.win_pos, self.root.win_size, self.root.win_maximized));
             }
@@ -5140,6 +5353,195 @@ mod tests {
                 return (result, output);
             }
         }
+    }
+
+    #[test]
+    fn folders_and_workspaces_open_in_a_new_window() {
+        let root = std::env::temp_dir().join(format!("flyexplorer-new-window-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("one.txt"), "1").unwrap();
+        let png = root.join("unused.png");
+        let window = || App::with_ctx_window(egui::Context::default(), Some(png.clone()), false);
+        let here = root.to_string_lossy().to_string();
+        let sub = format!("{here}/sub");
+        let entry = |name: &str, is_dir: bool| Entry { name: name.into(), is_dir, ..Default::default() };
+        let source = |select: &str| {
+            let mut app = window();
+            app.active = 1;
+            let p = &mut app.panes[1];
+            p.path = here.clone();
+            p.view = ViewMode::Icons;
+            p.entries = vec![entry("sub", true), entry("one.txt", false)];
+            p.selected = [select.to_string()].into_iter().collect();
+            app
+        };
+        let first_tabs = |app: &App| app.panes.sides[0].tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+
+        // ---- a folder: alone in the new window's first pane; the window it came from stays
+        let mut app = source("sub");
+        app.run_action(Action::OpenInNewWindow);
+        assert_eq!(app.panes[1].path, here);
+        assert_eq!(app.panes.sides[1].tabs.len(), 1);
+        let mut new = window();
+        new.show_in_new_window(app.want_new_window.take().expect("a window was asked for"));
+        assert_eq!(first_tabs(&new), [sub.clone()]);
+        assert_eq!(new.active, 0);
+        assert_eq!(new.panes[0].view, ViewMode::Icons);
+        assert!(new.panes[0].back.is_empty(), "Back must not lead to the home folder");
+
+        // ---- a file: its folder, with the file selected once it is listed
+        let mut app = source("one.txt");
+        app.run_action(Action::OpenInNewWindow);
+        let mut new = window();
+        new.show_in_new_window(app.want_new_window.take().unwrap());
+        assert_eq!(first_tabs(&new), [here.clone()]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while new.panes[0].loading.is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+            new.poll();
+        }
+        assert!(new.panes[0].selected.contains("one.txt"));
+
+        // ---- a server folder: a connection of its own, and the tab's password goes along
+        let mut app = source("sub");
+        let mut server = Favorite::new();
+        server.host = "127.0.0.1".into();
+        server.port = 1;
+        let conn = app.panes[1].conn.clone();
+        let p = &mut app.panes[1];
+        p.protocol = Some(server.protocol);
+        p.server = Some(server);
+        p.secret = "kept in memory".into();
+        assert!(!app.enabled(Action::OpenInNewWindow), "still connecting");
+        app.panes[1].on_server = true;
+        app.run_action(Action::OpenInNewWindow);
+        let request = app.want_new_window.take().unwrap();
+        match &request {
+            WindowRequest::Folder { tab, .. } => {
+                assert!(!Arc::ptr_eq(&tab.conn, &conn));
+                assert!(tab.is_remote() && !tab.on_server);
+                assert_eq!((tab.path.as_str(), tab.secret.as_str()), (sub.as_str(), "kept in memory"));
+            }
+            _ => panic!("not a folder"),
+        }
+        let mut new = window();
+        new.show_in_new_window(request);
+        assert!(new.panes[0].connecting());
+        assert_eq!(new.window_session().sides[0].len(), 1, "kept in the session while it connects");
+        new.want_column(0, "/");
+        assert!(new.panes[0].cols_pending.is_empty(), "this Mac's folders must not show as the server's");
+        // nothing answers there: the window falls back to the home folder and says why
+        let until = Instant::now() + Duration::from_secs(60);
+        while new.dialog.is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+            new.poll();
+        }
+        assert!(matches!(new.dialog, Some(Dialog::Message(_))));
+        assert!(!new.panes[0].blank && !new.panes[0].is_remote());
+        assert_eq!(new.panes[0].path, home_path());
+
+        // ---- a workspace: its tabs and name, in the new window only
+        let tab = |path: &str| settings::WsTab { server: None, path: path.into(), pinned: false, view: ViewMode::List };
+        let ws = Workspace { name: "Work".into(), sides: [vec![tab(&here), tab(&sub)], vec![tab(&sub)]], current: [1, 0], active: 1 };
+        let mut new = window();
+        new.show_in_new_window(WindowRequest::Workspace(ws));
+        assert_eq!(first_tabs(&new), [here.clone(), sub.clone()]);
+        assert_eq!((new.panes[0].path.as_str(), new.active), (sub.as_str(), 1));
+        assert_eq!(new.workspace.as_deref(), Some("Work"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn servers_stay_connected_until_disconnected() {
+        use connections::tests::{fake, wait_for};
+        let png = std::env::temp_dir().join(format!("flyexplorer-stay-{}.png", std::process::id()));
+        let window = || App::with_ctx_window(egui::Context::default(), Some(png.clone()), false);
+        let (fav, conn, disconnected) = fake("stays", false);
+        let count = || disconnected.load(Ordering::SeqCst);
+        let show = |app: &mut App| {
+            let mut p = Pane::with_conn(conn.upgrade().unwrap(), "/".into());
+            p.protocol = Some(fav.protocol);
+            p.server = Some(Favorite { password: String::new(), ..fav.clone() });
+            p.on_server = true;
+            app.add_tab(0, p)
+        };
+        // until the tab shows the server
+        let connect = |app: &mut App| {
+            let uid = app.connect_new_tab(0, fav.clone(), None);
+            let until = Instant::now() + Duration::from_secs(10);
+            while !app.panes.by_uid(uid).is_some_and(|p| p.on_server) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+                app.poll();
+            }
+            assert!(Arc::ptr_eq(&app.panes.by_uid(uid).unwrap().conn, &conn.upgrade().unwrap()), "a new connection was made");
+        };
+
+        // ---- closing the tab keeps the connection, and opening the server takes it back
+        let mut first = window();
+        show(&mut first);
+        let cur = first.panes.sides[0].cur;
+        first.close_tab(0, cur);
+        assert!(connections::is_open(&fav));
+        connect(&mut first);
+
+        // ---- so does closing the window, for another window to take
+        first.put_away();
+        drop(first);
+        let mut second = window();
+        connect(&mut second);
+
+        // ---- and closing a tab while it is still connecting
+        let cur = second.panes.sides[0].cur;
+        second.close_tab(0, cur);
+        let uid = second.connect_new_tab(0, fav.clone(), None);
+        let cur = second.panes.sides[0].cur;
+        second.close_tab(0, cur);
+        assert!(second.panes.by_uid(uid).is_none());
+        assert!(wait_for(|| !connections::is_idle(&fav)), "nothing connects");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !connections::is_idle(&fav) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+            second.poll();
+        }
+        connect(&mut second);
+        assert_eq!(count(), 0);
+
+        // ---- Disconnect with another tab on the same connection: only that tab leaves
+        show(&mut second);
+        second.disconnect(0);
+        assert!(!second.panes[0].is_remote());
+        assert!(connections::is_open(&fav));
+
+        // ---- disconnecting the server takes every tab off it, and closes it
+        second.leave_servers(Some(&fav));
+        assert!(second.panes.all().all(|p| !p.is_remote()));
+        assert!(!connections::is_open(&fav));
+        assert!(wait_for(|| count() == 1));
+
+        // ---- nothing copied from it is left to paste: that would connect again
+        let (fav, conn, _) = fake("stays-copied", false);
+        let copied = conn.upgrade().unwrap();
+        second.clip = Some(FileClip { conn: copied.clone(), dir: "/".into(), items: Vec::new(), cut: false, local: false, pb_count: 0, token: 0 });
+        connections::set_aside(&copied);
+        second.forget(&copied);
+        assert!(second.clip.is_none());
+        connections::close_idle(&fav);
+
+        // ---- disconnected while still connecting: the answer doesn't bring the server back
+        let (fav, conn, disconnected) = fake("stays-cancelled", false);
+        connections::set_aside(&conn.upgrade().unwrap());
+        let uid = second.connect_new_tab(0, fav.clone(), None);
+        second.disconnect_tab(uid);
+        let index = second.panes.sides[0].tabs.iter().position(|t| t.uid == uid).unwrap();
+        assert!(!second.panes.sides[0].tabs[index].is_remote() && !second.panes.sides[0].tabs[index].placeholder);
+        second.close_tab(0, index);
+        let until = Instant::now() + Duration::from_secs(10);
+        while connections::is_open(&fav) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+            second.poll();
+        }
+        assert!(!connections::is_open(&fav));
+        assert!(wait_for(|| disconnected.load(Ordering::SeqCst) == 1));
     }
 
     #[test]
