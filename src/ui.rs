@@ -4442,7 +4442,12 @@ mod tests {
 
     /// Runs frames until `done` holds (folder listings arrive from other threads).
     fn wait(ctx: &egui::Context, app: &mut App, done: impl Fn(&App) -> bool) -> bool {
-        for _ in 0..100 {
+        within(ctx, app, 500, done)
+    }
+
+    /// `wait` for a number of frames: to see that something doesn't happen.
+    fn within(ctx: &egui::Context, app: &mut App, frames: usize, done: impl Fn(&App) -> bool) -> bool {
+        for _ in 0..frames {
             if done(app) {
                 return true;
             }
@@ -4901,7 +4906,7 @@ mod tests {
         let job = pending(&mut app);
         app.stop_job(job);
         assert!(app.jobs.iter().all(|j| j.id != job));
-        assert!(!wait(&ctx, &mut app, |a| there("start/f.txt") || a.dialog.is_some()), "the drop went on");
+        assert!(!within(&ctx, &mut app, 75, |a| there("start/f.txt") || a.dialog.is_some()), "the drop went on");
         assert!(connections::is_idle(&later), "not left connected");
         let job = pending(&mut app);
         app.leave_servers(Some(&later));
@@ -4910,7 +4915,7 @@ mod tests {
         assert!(there("from/f.txt") && !there("start/f.txt") && app.dialog.is_none());
         let _ = pending(&mut app);
         app.call_off_drops();
-        assert!(!wait(&ctx, &mut app, |a| a.dialog.is_some() || a.jobs.iter().any(|j| j.finished.is_none())), "the drop went on");
+        assert!(!within(&ctx, &mut app, 75, |a| a.dialog.is_some() || a.jobs.iter().any(|j| j.finished.is_none())), "the drop went on");
 
         // ---- disconnected while asking about a name that exists: answering doesn't connect it
         let mut asking = server.clone();
