@@ -656,6 +656,9 @@ struct QuickLookState {
     pending: bool,
 }
 
+/// How long a finished job's line stays in the bottom bar.
+pub const JOB_SHOWN: Duration = Duration::from_secs(4);
+
 pub struct Job {
     pub id: u64,
     pub title: String,
@@ -2761,8 +2764,12 @@ impl App {
         if self.closings_seen != connections::closings() {
             self.forget_closed();
         }
-        // finished activities disappear after a few seconds
-        self.jobs.retain(|j| !(matches!(j.finished, Some(Ok(()))) && j.started.elapsed().as_secs() > 4));
+        // finished activities, done or stopped, disappear after a few seconds
+        self.jobs.retain(|j| !(j.finished.is_some() && j.started.elapsed() > JOB_SHOWN));
+        // an idle window draws no frames: ask for the one that takes the next line away
+        if let Some(left) = self.next_job_line_leaves() {
+            self.ctx.request_repaint_after(left + Duration::from_millis(50));
+        }
         self.quick_look_follow();
         if self.settings_dirty.map(|t| t.elapsed() > Duration::from_secs(2)).unwrap_or(false) {
             self.settings.save();
@@ -2880,6 +2887,11 @@ impl App {
                 }
             }
         }
+    }
+
+    /// How long until the next finished line leaves the bottom bar; none while nothing has finished.
+    fn next_job_line_leaves(&self) -> Option<Duration> {
+        self.jobs.iter().filter(|j| j.finished.is_some()).map(|j| JOB_SHOWN.saturating_sub(j.started.elapsed())).min()
     }
 
     fn on_job_done(&mut self, id: u64, result: Res<()>, output: Output) {

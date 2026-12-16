@@ -4332,7 +4332,8 @@ impl App {
             self.sidebar.save();
             self.save_session();
         }
-        if !self.jobs.is_empty() || self.panes.all().any(|p| p.loading.is_some() || !p.sizing.is_empty() || !p.cols_pending.is_empty()) {
+        // finished lines ask for their own frame when they are due to leave (in `poll`)
+        if self.jobs.iter().any(|j| j.finished.is_none()) || self.panes.all().any(|p| p.loading.is_some() || !p.sizing.is_empty() || !p.cols_pending.is_empty()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         if matches!(self.dialog, Some(Dialog::Find { running: true, .. }) | Some(Dialog::Sync { comparing: true, .. }) | Some(Dialog::Info { result: None, .. })) {
@@ -4681,6 +4682,85 @@ mod tests {
         fn upload(&mut self, _: &std::path::Path, _: &str, _: &mut dyn FnMut(u64)) -> crate::vfs::Res<()> {
             Err("nowhere".into())
         }
+    }
+
+    /// Part of `window_interactions` (each test of its own would set HOME again while another
+    /// runs): finished lines in the bottom bar leave on their own, even in an idle window.
+    fn finished_job_lines_leave(ctx: &egui::Context, app: &mut App) {
+        use crate::app::{local_conn, Dest, JOB_SHOWN};
+        use crate::jobs::{Item, Kind};
+        use std::time::{Duration, Instant};
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let t = home.join("job-lines");
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("to")).unwrap();
+        std::fs::write(t.join("note.txt"), "n").unwrap();
+        let s = |p: PathBuf| p.to_string_lossy().to_string();
+        let item = |name: &str| Item { path: s(t.join(name)), name: name.into(), is_dir: false, size: None, modified: None, to_name: None };
+        let dest = Dest { conn: local_conn(), dir: s(t.join("to")), title: "to".into(), local: true };
+        // done, and both panes listed again: nothing left that changes settings or the session
+        let quiet = |a: &App| {
+            !a.jobs.is_empty() && a.jobs.iter().all(|j| j.finished.is_some()) && a.panes.all().all(|p| p.loading.is_none() && p.sizing.is_empty() && p.cols_pending.is_empty())
+        };
+        app.dialog = None;
+        app.waiting_dialogs.clear();
+        app.jobs.clear();
+        // a missing file fails at once instead of after the retries
+        let retry = app.settings.retry;
+        app.settings.retry = false;
+        // one frame without the screenshot mode, which asks for every frame (and keeps settings
+        // and the session from being saved, so it is back on between frames): the wait egui is
+        // then asked for
+        let idle_frame = |app: &mut App| {
+            let screenshot = app.screenshot.take();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1240.0, 760.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+            app.screenshot = screenshot;
+            out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX)
+        };
+        // frames until nothing more is asked for at once
+        let settled = |app: &mut App| {
+            let mut delay = Duration::ZERO;
+            for _ in 0..50 {
+                delay = idle_frame(app);
+                if delay > Duration::from_millis(250) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            delay
+        };
+        let long_ago = || Instant::now().checked_sub(JOB_SHOWN + Duration::from_millis(100)).expect("the Mac has been up a few seconds");
+        let due = |delay: Duration| delay > Duration::from_secs(2) && delay <= JOB_SHOWN + Duration::from_millis(100);
+
+        // ---- a finished copy: the idle window asks for the frame that takes its line away
+        app.start_transfer_to(Kind::Copy, local_conn(), s(t.clone()), vec![item("note.txt")], dest.clone(), crate::settings::Policy::Replace);
+        assert!(wait(ctx, app, quiet), "copy didn't finish");
+        assert!(matches!(app.jobs[0].finished, Some(Ok(()))));
+        assert!(t.join("to/note.txt").exists());
+        let delay = settled(app);
+        assert!(due(delay), "the Done line doesn't ask for its frame: {delay:?}");
+        app.jobs[0].started = long_ago();
+        let delay = idle_frame(app);
+        assert!(app.jobs.is_empty(), "the Done line stayed");
+        assert!(delay > JOB_SHOWN, "frames still asked for after the Done line left: {delay:?}");
+
+        // ---- a copy that fails leaves too, after the same few seconds
+        app.start_transfer_to(Kind::Copy, local_conn(), s(t.clone()), vec![item("gone.txt")], dest, crate::settings::Policy::Replace);
+        assert!(wait(ctx, app, quiet), "failing copy didn't finish");
+        assert!(matches!(app.jobs[0].finished, Some(Err(_))));
+        app.dialog = None;
+        app.waiting_dialogs.clear();
+        let delay = settled(app);
+        assert!(due(delay), "the Stopped line doesn't ask for its frame: {delay:?}");
+        app.jobs[0].started = long_ago();
+        let delay = idle_frame(app);
+        assert!(app.jobs.is_empty(), "the Stopped line stayed");
+        assert!(delay > JOB_SHOWN, "frames still asked for after the Stopped line left: {delay:?}");
+
+        app.settings.retry = retry;
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     /// Called from `window_interactions` (each test of its own would set HOME again while
@@ -5151,6 +5231,7 @@ mod tests {
 
         locations_eject_and_network(&ctx, &mut app);
         busy_connections_and_background_errors(&ctx, &mut app);
+        finished_job_lines_leave(&ctx, &mut app);
     }
 
     /// Part of `window_interactions` (one test, as both need HOME).

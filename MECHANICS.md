@@ -275,7 +275,9 @@ sets itself wins.
   with the favorite's host (so `~/.ssh/config` applies), signs in with the agent or a key file
   only, and the job falls back to the file-by-file sync when ssh can't sign in that way or the
   server has no rsync.
-- Progress shows bytes done of total and the current file in the bottom bar.
+- Progress shows bytes done of total and the current file in the bottom bar. A finished line
+  (“Done”, or “Stopped” when it failed or was stopped) leaves on its own after 4 s
+  (**estimated**), even when the window is idle.
 - Move within this Mac is a rename; elsewhere it is copy then delete.
 - On this Mac and mounted shares, Delete moves items to the Trash (NSFileManager
   `trashItemAtURL`), with no question; it can be undone. Locked items (Finder's Get Info
