@@ -927,7 +927,8 @@ pub struct App {
     pub workspace_renames: Vec<(String, String)>,
     /// The window title last sent to macOS.
     pub title_sent: String,
-    pub filter: String,
+    /// What the filter box holds for each pane; the box shows the active pane's.
+    pub filters: [String; 2],
     pub sync_browsing: bool,
     pub jobs: Vec<Job>,
     next_job: u64,
@@ -1143,7 +1144,7 @@ impl App {
             workspace: None,
             workspace_renames: Vec::new(),
             title_sent: String::new(),
-            filter: String::new(),
+            filters: Default::default(),
             sync_browsing: false,
             jobs: Vec::new(),
             next_job: 1,
@@ -3432,7 +3433,7 @@ impl App {
             self.fire(action);
             return;
         }
-        let shown = self.panes[a].visible(self.show_hidden(), &self.filter);
+        let shown = self.panes[a].visible(self.show_hidden(), &self.filters[a]);
         let pressed = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
         let mods = ctx.input(|i| i.modifiers);
         if mods.command {
@@ -3885,7 +3886,7 @@ impl App {
         crate::quicklook::set_side_keys(icons);
         // a question or a rename is open: the selection stays as it is
         if !arrows.is_empty() && self.dialog.is_none() && self.inline_edit.is_none() {
-            let shown = self.panes[a].visible(self.show_hidden(), &self.filter);
+            let shown = self.panes[a].visible(self.show_hidden(), &self.filters[a]);
             let cols = self.panes[a].grid_cols.max(1) as isize;
             for arrow in arrows {
                 use crate::quicklook::Arrow;
@@ -3913,6 +3914,7 @@ impl App {
 
     pub fn swap_panes(&mut self) {
         self.panes.sides.swap(0, 1);
+        self.filters.swap(0, 1);
         self.active = 1 - self.active;
     }
 
@@ -4210,7 +4212,7 @@ impl App {
     pub fn quick_select(&mut self, pattern: &str, select: bool) {
         let a = self.active;
         let pats = vfs::patterns(pattern);
-        let shown = self.panes[a].visible(self.show_hidden(), &self.filter);
+        let shown = self.panes[a].visible(self.show_hidden(), &self.filters[a]);
         let p = &mut self.panes[a];
         for i in shown {
             let n = p.entries[i].name.clone();
@@ -4656,12 +4658,12 @@ impl App {
             Undo => self.undo_last(),
             Redo => self.redo_last(),
             SelectAll => {
-                let shown = self.panes[a].selectable(self.show_hidden(), &self.filter);
+                let shown = self.panes[a].selectable(self.show_hidden(), &self.filters[a]);
                 let p = &mut self.panes[a];
                 p.selected = shown.iter().map(|&i| p.entries[i].name.clone()).collect();
             }
             InvertSelection => {
-                let shown = self.panes[a].selectable(self.show_hidden(), &self.filter);
+                let shown = self.panes[a].selectable(self.show_hidden(), &self.filters[a]);
                 let p = &mut self.panes[a];
                 p.selected = shown.iter().map(|&i| p.entries[i].name.clone()).filter(|n| !p.selected.contains(n)).collect();
             }

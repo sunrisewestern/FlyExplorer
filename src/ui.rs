@@ -20,6 +20,8 @@ const TOOLBAR_H: f32 = 52.0;
 const TAB_H: f32 = 28.0;
 const HEAD_H: f32 = 26.0;
 const PATHBAR_H: f32 = 26.0;
+/// The strip under a list that goes on further down.
+const MORE_H: f32 = 20.0;
 /// Room for the window's traffic lights when the sidebar is hidden.
 const TRAFFIC_W: f32 = 78.0;
 
@@ -546,6 +548,47 @@ fn chevron(p: &egui::Painter, c: Pos2, open: bool, col: Color32) {
     poly(p, c, &pts, false, Stroke::new(1.4, col));
 }
 
+/// Splits a list's area when its rows don't all fit: the rows keep the top, and a strip under
+/// them (`more_strip`) tells how many items are further down. An area too short for a whole row
+/// beside the strip goes without one.
+fn split_more(area: Rect, rows: usize, row_h: f32) -> (Rect, Option<Rect>) {
+    if rows as f32 * row_h <= area.height() || area.height() < row_h + MORE_H {
+        return (area, None);
+    }
+    let y = area.bottom() - MORE_H;
+    (area.with_max_y(y), Some(area.with_min_y(y)))
+}
+
+/// How many of a list's rows end above the bottom of a view `height` high at `offset`: the
+/// rows after them are the ones "N more below" counts.
+fn rows_seen(offset: f32, height: f32, row_h: f32) -> usize {
+    ((offset + height + 1.0) / row_h).floor().max(0.0) as usize
+}
+
+/// The strip under a list whose rows don't all fit: "37 more below", or that this is the end.
+fn more_strip(ui: &egui::Ui, strip: Rect, below: usize) {
+    let pal = crate::theme::palette();
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(Rect, usize)>>(egui::Id::unique("test-more")).push((strip, below)));
+    let painter = ui.painter_at(strip);
+    painter.line_segment([strip.left_top(), strip.right_top()], Stroke::new(1.0, pal.line));
+    let font = FontId::proportional(11.5);
+    if below == 0 {
+        painter.text(strip.center(), Align2::CENTER_CENTER, "End of list", font, pal.text_dim);
+    } else {
+        let text = painter.text(strip.center() + Vec2::new(7.0, 0.0), Align2::CENTER_CENTER, format!("{below} more below"), font, pal.text);
+        chevron(&painter, Pos2::new(text.left() - 9.0, strip.center().y), true, pal.text);
+    }
+}
+
+/// A folder's row takes drops only where it shows, not past the end of its list.
+fn add_target(targets: &mut Vec<(Rect, DropTarget)>, list: Rect, row: Rect, target: DropTarget) {
+    let seen = row.intersect(list);
+    if seen.is_positive() {
+        targets.push((seen, target));
+    }
+}
+
 /// Something the user did in this frame, carried out after drawing.
 enum Cmd {
     Act(Action),
@@ -957,7 +1000,13 @@ impl App {
         let ui = &mut child;
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.add_space(left_pad);
-        let mut filter = std::mem::take(&mut self.filter);
+        // the box shows the other pane's filter now: typing and undo don't carry over to it
+        let filter_id = ui.scope_id().with("filter-box");
+        if ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(filter_id, a), a)) != a {
+            egui::text_edit::TextEditState::default().store(ui.ctx(), filter_id);
+            ui.memory_mut(|m| m.surrender_focus(filter_id));
+        }
+        let mut filter = std::mem::take(&mut self.filters[a]);
         let app: &App = self;
         let tip = |act: Action, t: &str| {
             let k = app.shortcut(act);
@@ -1012,7 +1061,7 @@ impl App {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(12.0);
-            let search = egui::TextEdit::singleline(&mut filter).hint_text("🔍 Filter").desired_width(search_w).margin(Vec2::new(10.0, 5.0));
+            let search = egui::TextEdit::singleline(&mut filter).id(filter_id).hint_text("🔍 Filter").desired_width(search_w).margin(Vec2::new(10.0, 5.0));
             ui.add(search);
             for g in groups[first..].iter().rev() {
                 let n: usize = g.iter().map(|id| if matches!(*id, "view" | "layout") { 3 } else { 1 }).sum();
@@ -1023,7 +1072,7 @@ impl App {
                 });
             }
         });
-        self.filter = filter;
+        self.filters[a] = filter;
         self.apply(cmds, a);
     }
 
@@ -1735,7 +1784,7 @@ impl App {
                     self.active = idx;
                     self.pending_rename = None;
                     self.panes[idx].pending_select = None;
-                    let shown = self.panes[idx].visible(self.show_hidden(), &self.filter);
+                    let shown = self.panes[idx].visible(self.show_hidden(), &self.filters[idx]);
                     let p = &mut self.panes[idx];
                     let Some(name) = p.entries.get(i).map(|e| e.name.clone()) else { continue };
                     if double {
@@ -2429,12 +2478,28 @@ impl App {
         }
         let font = FontId::proportional(11.5);
         let widths: Vec<f32> = crumbs.iter().map(|(s, _)| ui.fonts_mut(|f| f.layout_no_wrap(s.clone(), font.clone(), pal.text).size().x) + 38.0).collect();
+        // the filter box shows the active pane's filter: the other pane tells of its own here
+        let filter = self.filters[idx].trim();
+        let mut filter_w = 0.0;
+        if !is_active && !filter.is_empty() {
+            let mut job = egui::text::LayoutJob::simple_singleline(format!("Filter: {filter}"), font.clone(), pal.text);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((path_rect.width() * 0.35).max(40.0));
+            let text = ui.fonts_mut(|f| f.layout_job(job));
+            let chip = Rect::from_min_max(Pos2::new(path_rect.right() - text.size().x - 22.0, path_rect.top() + 4.0), path_rect.right_bottom() - Vec2::new(6.0, 4.0));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test-filter-tag").with(idx), chip));
+            painter.rect_filled(chip, CornerRadius::same(5), pal.accent.gamma_multiply(0.18));
+            painter.galley(chip.center() - text.size() / 2.0, text, pal.text);
+            filter_w = chip.width() + 6.0;
+        }
         // keep the end visible when the path is long
         let mut start = 0;
-        let avail = path_rect.width() - 30.0;
+        let avail = path_rect.width() - 30.0 - filter_w;
         while start + 1 < crumbs.len() && widths[start..].iter().sum::<f32>() > avail {
             start += 1;
         }
+        let path_end = path_rect.right() - filter_w;
+        let painter = painter.with_clip_rect(path_rect.with_max_x(path_end));
         let mut x = path_rect.left() + 10.0;
         if start > 0 {
             painter.text(Pos2::new(x, path_rect.center().y), Align2::LEFT_CENTER, "…  ›", font.clone(), pal.text_dim);
@@ -2444,6 +2509,7 @@ impl App {
         for (i, (label, path)) in crumbs.iter().enumerate().skip(start) {
             let w = widths[i] - 38.0;
             let r = Rect::from_min_size(Pos2::new(x - 4.0, path_rect.top() + 3.0), Vec2::new(w + 26.0, path_rect.height() - 6.0));
+            let r = r.with_max_x(r.right().min(path_end));
             let resp = ui.interact(r, ui.scope_id().with(("crumb", idx, i)), Sense::click());
             let target = DropTarget::Folder { side: idx, path: path.clone() };
             let over = self.drag.is_some() && self.drop_hover.as_ref() == Some(&target);
@@ -2532,7 +2598,7 @@ impl App {
         } else if shown_empty && !has_draft && p.loading.is_none() {
             child.add_space(40.0);
             child.vertical_centered(|ui| {
-                let msg = if self.filter.trim().is_empty() { "This folder is empty" } else { "Nothing matches the filter" };
+                let msg = if self.filters[idx].trim().is_empty() { "This folder is empty" } else { "Nothing matches the filter" };
                 ui.label(egui::RichText::new(msg).color(pal.text_dim));
             });
             true
@@ -2737,9 +2803,7 @@ impl App {
             }
         }
 
-        let list_rect = Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max);
-        let bg = ui.interact(list_rect, ui.scope_id().with(("pane-bg", idx)), Sense::click_and_drag());
-        let shown = self.panes[idx].visible(self.show_hidden(), &self.filter);
+        let shown = self.panes[idx].visible(self.show_hidden(), &self.filters[idx]);
         let inline_here = self.inline_edit.as_ref().map(|e| e.side == idx && e.dir == self.panes[idx].path).unwrap_or(false);
         let draft_kind = self
             .inline_edit
@@ -2781,6 +2845,8 @@ impl App {
             rows.insert(at.min(rows.len()), ListRow::Draft);
         }
 
+        let (list_rect, more) = split_more(Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max), rows.len(), ROW_H);
+        let bg = ui.interact(list_rect, ui.scope_id().with(("pane-bg", idx)), Sense::click_and_drag());
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("list-ui", idx)).max_rect(list_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(list_rect);
         let placeholder = self.pane_placeholder(&mut child, idx, shown.is_empty());
@@ -2843,8 +2909,9 @@ impl App {
             // disclosure triangles: rows move right to make room, and by one step per level
             let folding = app.folding(idx);
             let fold_w = if folding { 14.0 } else { 0.0 };
+            // before show_rows: it adds the spacing to the row height it works with
+            child.spacing_mut().item_spacing.y = 0.0;
             let out = sa.show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
                 for r_idx in range {
                     match &rows[r_idx] {
                         ListRow::Header { key, count, collapsed } => {
@@ -2897,7 +2964,7 @@ impl App {
                                 if app.drag.is_some() && app.drop_hover.as_ref() == Some(&t) {
                                     painter.rect_stroke(pill, CornerRadius::same(5), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
                                 }
-                                targets.push((rect, t));
+                                add_target(&mut targets, list_rect, rect, t);
                             }
                             if is_active && p.cursor == Some(i) && !selected {
                                 painter.rect_stroke(pill.shrink(0.5), CornerRadius::same(5), Stroke::new(1.0, pal.cursor_ring), StrokeKind::Inside);
@@ -3020,6 +3087,17 @@ impl App {
             off = out.state.clamped_offset().y;
             ui.ctx().data_mut(|d| d.insert_temp(off_id, off));
             self.drop_targets.extend(targets);
+            if let Some(strip) = more {
+                let below = rows
+                    .iter()
+                    .skip(rows_seen(off, list_rect.height(), ROW_H))
+                    .map(|r| match r {
+                        ListRow::Header { count, collapsed, .. } => if *collapsed { *count } else { 0 },
+                        ListRow::Draft | ListRow::Item { .. } => 1,
+                    })
+                    .sum();
+                more_strip(ui, strip, below);
+            }
         }
         if bg.drag_started() {
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(list_rect.min);
@@ -3063,13 +3141,9 @@ impl App {
     fn icon_view(&mut self, ui: &mut egui::Ui, idx: usize, body: Rect, cmds: &mut Vec<Cmd>) {
         let pal = crate::theme::palette();
         let is_active = self.active == idx;
-        let bg = ui.interact(body, ui.scope_id().with(("pane-bg", idx)), Sense::click_and_drag());
-        let shown = self.panes[idx].visible(self.show_hidden(), &self.filter);
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("icons-ui", idx)).max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
-        child.set_clip_rect(body);
+        let shown = self.panes[idx].visible(self.show_hidden(), &self.filters[idx]);
         let cols = (((body.width() - 16.0) / ICON_CELL.x).floor() as usize).max(1);
         self.panes[idx].grid_cols = cols;
-        let placeholder = self.pane_placeholder(&mut child, idx, shown.is_empty());
         let off_id = ui.scope_id().with(("icon-offset", idx));
         let prev_off = ui.ctx().data(|d| d.get_temp::<f32>(off_id)).unwrap_or(0.0);
         let mut off = prev_off;
@@ -3119,6 +3193,11 @@ impl App {
             out
         };
 
+        let (body, more) = split_more(body, icon_rows.len(), row_h);
+        let bg = ui.interact(body, ui.scope_id().with(("pane-bg", idx)), Sense::click_and_drag());
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("icons-ui", idx)).max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(body);
+        let placeholder = self.pane_placeholder(&mut child, idx, shown.is_empty());
         if !placeholder && !icon_rows.is_empty() {
             let rows = icon_rows.len();
             let mut sa = egui::ScrollArea::vertical().id_salt(("icons", idx)).auto_shrink([false, false]);
@@ -3170,8 +3249,9 @@ impl App {
             let mut targets: Vec<(Rect, DropTarget)> = Vec::new();
             let tex = app.file_icons.as_ref();
             let thumb_place = app.thumb_place(idx, child.ctx());
+            // before show_rows: it adds the spacing to the row height it works with
+            child.spacing_mut().item_spacing = Vec2::ZERO;
             let out = sa.show_rows(&mut child, row_h, rows, |ui, range| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
                 for row in range {
                     match &icon_rows[row] {
                         IconRow::Header { key, count, collapsed } => {
@@ -3223,7 +3303,7 @@ impl App {
                                     if app.drag.is_some() && app.drop_hover.as_ref() == Some(&t) {
                                         painter.rect_stroke(icon_bg, CornerRadius::same(8), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
                                     }
-                                    targets.push((cell, t));
+                                    add_target(&mut targets, body, cell, t);
                                 }
                                 if e.is_dir {
                                     paint_folder_sized(painter, icon_c, 2.9, false);
@@ -3301,6 +3381,17 @@ impl App {
             off = out.state.clamped_offset().y;
             ui.ctx().data_mut(|d| d.insert_temp(off_id, off));
             self.drop_targets.extend(targets);
+            if let Some(strip) = more {
+                let below = icon_rows
+                    .iter()
+                    .skip(rows_seen(off, body.height(), row_h))
+                    .map(|r| match r {
+                        IconRow::Header { count, collapsed, .. } => if *collapsed { *count } else { 0 },
+                        IconRow::Items(v) => v.len(),
+                    })
+                    .sum();
+                more_strip(ui, strip, below);
+            }
         }
         if bg.drag_started() {
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(body.min);
@@ -3369,12 +3460,12 @@ impl App {
         }
         if visible.len() == 1 || self.panes[idx].error.is_some() {
             let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("cols-ph", idx)).max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
-            let shown = self.panes[idx].visible(show_hidden, &self.filter);
+            let shown = self.panes[idx].visible(show_hidden, &self.filters[idx]);
             if self.pane_placeholder(&mut child, idx, shown.is_empty()) {
                 return;
             }
         }
-        let current_shown = self.panes[idx].visible(show_hidden, &self.filter);
+        let current_shown = self.panes[idx].visible(show_hidden, &self.filters[idx]);
         let inline_here = self.inline_edit.as_ref().map(|e| e.side == idx && e.dir == path).unwrap_or(false);
         let mut inline = if inline_here { self.inline_edit.take() } else { None };
         let app: &App = self;
@@ -3411,8 +3502,9 @@ impl App {
                     }
                 }
             }
-            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("col", idx, dir.as_str())).max_rect(col.shrink2(Vec2::new(0.0, 1.0))).layout(egui::Layout::top_down(egui::Align::Min)));
-            child.set_clip_rect(col);
+            let (list, more) = split_more(col.shrink2(Vec2::new(0.0, 1.0)), rows.len(), ROW_H);
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("col", idx, dir.as_str())).max_rect(list).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(list);
             if !is_current && cached.is_none() {
                 child.add_space(12.0);
                 child.vertical_centered(|ui| {
@@ -3426,7 +3518,7 @@ impl App {
                     ui.label(egui::RichText::new(if is_current && p.loading.is_some() { "Loading…" } else { "Empty" }).color(pal.text_dim));
                 });
             }
-            let col_bg = ui.interact(col, ui.scope_id().with(("col-bg", idx, dir.as_str())), Sense::click());
+            let col_bg = ui.interact(list, ui.scope_id().with(("col-bg", idx, dir.as_str())), Sense::click());
             if col_bg.clicked() {
                 if is_current {
                     cmds.push(Cmd::BgClick);
@@ -3447,23 +3539,24 @@ impl App {
                 None
             };
             if let Some(pos) = inline_pos {
-                sa = sa.vertical_scroll_offset((pos as f32 * ROW_H - col.height() * 0.25).max(0.0));
+                sa = sa.vertical_scroll_offset((pos as f32 * ROW_H - list.height() * 0.25).max(0.0));
             } else if is_current && p.scroll_to_cursor {
                 if let Some(pos) = p.cursor.and_then(|c| current_shown.iter().position(|&i| i == c)) {
-                    sa = sa.vertical_scroll_offset((pos as f32 * ROW_H - col.height() / 2.0).max(0.0));
+                    sa = sa.vertical_scroll_offset((pos as f32 * ROW_H - list.height() / 2.0).max(0.0));
                 }
             }
             if !is_current {
                 if let Some(pos) = next_on_path.as_ref().and_then(|n| rows.iter().position(|(_, e)| &e.name == n)) {
                     let key = ui.scope_id().with(("col-scrolled", idx, dir.as_str()));
                     if !ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
-                        sa = sa.vertical_scroll_offset((pos as f32 * ROW_H - col.height() / 3.0).max(0.0));
+                        sa = sa.vertical_scroll_offset((pos as f32 * ROW_H - list.height() / 3.0).max(0.0));
                         ui.ctx().data_mut(|d| d.insert_temp(key, true));
                     }
                 }
             }
-            sa.show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
+            // before show_rows: it adds the spacing to the row height it works with
+            child.spacing_mut().item_spacing.y = 0.0;
+            let out = sa.show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
                 for r in range {
                     let (i, e) = &rows[r];
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click_and_drag());
@@ -3480,7 +3573,7 @@ impl App {
                         if app.drag.is_some() && app.drop_hover.as_ref() == Some(&t) {
                             painter.rect_stroke(pill, CornerRadius::same(5), Stroke::new(2.0, pal.accent), StrokeKind::Inside);
                         }
-                        targets.push((rect, t));
+                        add_target(&mut targets, list, rect, t);
                     }
                     let txt = if strong { pal.sel_active_text } else { pal.text };
                     let tex = app.file_icons.as_ref();
@@ -3562,6 +3655,10 @@ impl App {
                     }
                 }
             });
+            if let Some(strip) = more {
+                let below = rows.len().saturating_sub(rows_seen(out.state.clamped_offset().y, list.height(), ROW_H));
+                more_strip(ui, strip, below);
+            }
         }
         if inline_here {
             self.inline_edit = inline;
@@ -3610,7 +3707,7 @@ impl App {
         let mut text = if p.blank {
             "No tabs open".to_string()
         } else {
-            let shown = p.visible(self.show_hidden(), &self.filter).len();
+            let shown = p.visible(self.show_hidden(), &self.filters[self.active]).len();
             let sel = p.selected.len();
             let mut t = if sel > 0 {
                 let size: u64 = p.entries.iter().filter(|e| p.selected.contains(&e.name)).filter_map(|e| p.entry_size(e)).sum();
@@ -3872,6 +3969,8 @@ impl App {
             } else if let Some(name) = step.strip_prefix("sel:") {
                 let a = self.active;
                 self.panes[a].select_only(name);
+            } else if let Some(text) = step.strip_prefix("filter:") {
+                self.filters[self.active] = text.to_string();
             } else if let Some(act) = Action::ALL.iter().find(|x| format!("{x:?}") == step) {
                 self.run_action(*act);
             } else {
@@ -5034,6 +5133,148 @@ mod tests {
         let mut key = server.clone();
         key.key_path = "/other/key".into();
         assert!(connections::same_files(&server, &server) && !connections::same_files(&server, &key));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The strips drawn in one frame: where each is, and how many items it says are below.
+    fn strips(ctx: &egui::Context, app: &mut App) -> Vec<(Rect, usize)> {
+        let id = egui::Id::unique("test-more");
+        ctx.data_mut(|d| d.remove::<Vec<(Rect, usize)>>(id));
+        frame(ctx, app, vec![]);
+        ctx.data(|d| d.get_temp(id)).unwrap_or_default()
+    }
+
+    #[test]
+    fn long_lists_fill_the_pane_and_tell_what_is_below() {
+        let (ctx, mut app) = test_app();
+        let root = std::env::temp_dir().join(format!("flyexplorer-long-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("few")).unwrap();
+        std::fs::create_dir_all(root.join("many")).unwrap();
+        std::fs::write(root.join("few/a.txt"), "a").unwrap();
+        for i in 1..=30 {
+            std::fs::write(root.join(format!("many/f{i}.txt")), "x").unwrap();
+            std::fs::write(root.join(format!("many/g{i}.png")), "x").unwrap();
+        }
+        app.settings.split = Split::Vertical;
+        app.settings.single_pane = false;
+        let s = |p: &str| root.join(p).to_string_lossy().to_string();
+        app.open_local_tab(0, s("many"));
+        app.open_local_tab(1, s("few"));
+        app.active = 0;
+        assert!(wait(&ctx, &mut app, |a| a.panes[0].entries.len() == 60 && a.panes[1].entries.len() == 1));
+
+        // ---- only the list that goes on has a strip, and its rows reach down to it
+        let seen = strips(&ctx, &mut app);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let (strip, below) = seen[0];
+        click(&ctx, &mut app, Pos2::new(strip.left() + 60.0, strip.top() - ROW_H));
+        let last = app.panes[0].cursor.expect("no row just above the strip");
+        assert!((59 - below..=60 - below).contains(&last), "row {last} is above the strip, {below} below");
+
+        // ---- at the end nothing is below, and the last row sits right above the strip
+        app.panes[0].cursor = Some(59);
+        app.panes[0].scroll_to_cursor = true;
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(strips(&ctx, &mut app), vec![(strip, 0)]);
+        click(&ctx, &mut app, Pos2::new(strip.left() + 60.0, strip.top() - ROW_H / 2.0));
+        assert_eq!(app.panes[0].cursor, Some(59));
+
+        // ---- items in a folded group count too
+        app.panes[0].group_by = GroupBy::Kind;
+        let groups = build_groups(&app.panes[0], &app.panes[0].visible(false, ""), true);
+        assert_eq!(groups.len(), 2);
+        app.panes[0].collapsed_groups.insert(groups[1].0.clone());
+        app.panes[0].cursor = Some(groups[0].2[0]);
+        app.panes[0].scroll_to_cursor = true;
+        frame(&ctx, &mut app, vec![]);
+        let (_, below) = strips(&ctx, &mut app)[0];
+        assert!((31..60).contains(&below), "{below} below leaves out the folded group");
+
+        // ---- icons and columns have it as well
+        app.panes[0].group_by = GroupBy::None;
+        for view in [ViewMode::Icons, ViewMode::Columns] {
+            app.panes[0].view = view;
+            frame(&ctx, &mut app, vec![]);
+            assert!(strips(&ctx, &mut app).iter().any(|(_, below)| (1..60).contains(below)), "no strip in {view:?}");
+        }
+
+        // ---- a click on a column's strip isn't one on the column's background
+        app.panes[0].select_only("f1.txt");
+        let (strip, _) = strips(&ctx, &mut app)[0];
+        click(&ctx, &mut app, strip.center());
+        assert!(app.panes[0].selected.contains("f1.txt"), "the click cleared the selection");
+
+        // ---- an area too short for a row beside the strip has none
+        let area = |h: f32| Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, h));
+        assert_eq!(split_more(area(ROW_H + MORE_H - 1.0), 9, ROW_H), (area(ROW_H + MORE_H - 1.0), None));
+        assert_eq!(split_more(area(ROW_H + MORE_H), 9, ROW_H).0.height(), ROW_H);
+        assert_eq!(split_more(Rect::from_min_max(Pos2::new(0.0, 5.0), Pos2::new(200.0, 0.0)), 0, ROW_H).1, None);
+
+        // ---- a folder's row cut off by the end of the list takes no drops past it
+        let mut targets = Vec::new();
+        for top in [90.0, 100.0] {
+            add_target(&mut targets, area(100.0), area(ROW_H).translate(Vec2::new(0.0, top)), DropTarget::Pane(0));
+        }
+        assert_eq!(targets.iter().map(|(r, _)| (r.top(), r.bottom())).collect::<Vec<_>>(), [(90.0, 100.0)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_filter_belongs_to_the_active_pane() {
+        let (ctx, mut app) = test_app();
+        // a name too long for the path bar
+        let root = std::env::temp_dir().join(format!("flyexplorer-filter-{}-{}", std::process::id(), "long".repeat(30)));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for f in ["apple.txt", "banana.txt", "cherry.txt"] {
+            std::fs::write(root.join(f), f).unwrap();
+        }
+        app.settings.split = Split::Vertical;
+        app.settings.single_pane = false;
+        let dir = root.to_string_lossy().to_string();
+        app.open_local_tab(0, dir.clone());
+        app.open_local_tab(1, dir);
+        app.active = 0;
+        assert!(wait(&ctx, &mut app, |a| (0..2).all(|i| a.panes[i].entries.len() == 3)));
+        let shown = |app: &App, side: usize| app.panes[side].visible(false, &app.filters[side]).len();
+        let filter_box = Pos2::new(1240.0 - 60.0, TOOLBAR_H / 2.0);
+
+        // ---- typing filters the active pane alone
+        click(&ctx, &mut app, filter_box);
+        frame(&ctx, &mut app, vec![egui::Event::Text("apple".into())]);
+        assert_eq!(app.filters, ["apple".to_string(), String::new()]);
+        assert_eq!((shown(&app, 0), shown(&app, 1)), (1, 3));
+
+        // ---- the other pane gets its own filter, and the first keeps its
+        click(&ctx, &mut app, Pos2::new(1200.0, 600.0));
+        assert_eq!(app.active, 1);
+        click(&ctx, &mut app, filter_box);
+        frame(&ctx, &mut app, vec![egui::Event::Text("an".into())]);
+        assert_eq!(app.filters, ["apple".to_string(), "an".to_string()]);
+
+        // ---- Select All takes what the active pane shows
+        app.run_action(Action::SelectAll);
+        assert_eq!(app.panes[1].selected.iter().collect::<Vec<_>>(), ["banana.txt"]);
+
+        // ---- swapping the panes takes the filters along
+        app.swap_panes();
+        assert_eq!(app.filters, ["an".to_string(), "apple".to_string()]);
+        frame(&ctx, &mut app, vec![]);
+
+        // ---- switching panes from the menu bar takes the keyboard from the filter box
+        assert_eq!(app.active, 0);
+        click(&ctx, &mut app, filter_box);
+        assert!(ctx.memory(|m| m.focused()).is_some(), "the filter box didn't get the keyboard");
+        app.run_action(Action::SwitchPane);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+
+        // ---- the other pane's filter tag isn't covered by a long path: a click only makes it active
+        let seq = app.panes[0].seq;
+        let tag = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("test-filter-tag").with(0usize))).expect("no filter tag");
+        click(&ctx, &mut app, tag.center());
+        assert_eq!((app.active, app.panes[0].seq), (0, seq));
         let _ = std::fs::remove_dir_all(&root);
     }
 

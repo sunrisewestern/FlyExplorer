@@ -120,6 +120,13 @@ sets itself wins.
   Sync to… shows ⇆.
 - While a dialog or a text field has the keyboard, the menu bar's shortcuts step aside, so
   ⌘A, ⌘C, ⌘V, ⌘X and ⌘Z edit the text.
+- The filter box (rebuild choice) shows the names holding its text in the active pane only. Each
+  pane has its own filter: the box shows the active pane's, and the other pane's is written at the
+  end of its path bar. It stays when the pane goes to another folder or tab, and moves with the
+  pane on Swap.
+- A list whose items don't all fit has a strip under it (rebuild choice): “37 more below” counts
+  the items not fully in view yet (a folded group's too), “End of list” means there are no more. In Columns
+  view each column has its own.
 - Selecting: click, ⌘-click, ⇧-click, or drag from empty space (or a row's empty part) to draw
   a selection box; the list scrolls when the box reaches its edge.
 - Dragging items (from their icon or name) onto a folder or the other pane copies them, or
